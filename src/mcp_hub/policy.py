@@ -273,6 +273,11 @@ class MCPConfig(BaseModel):
     # http fields (required when transport == "http")
     url: str | None = None
 
+    # Per-request read timeout (seconds) for calls to this MCP. http and
+    # container only; None keeps the fanout default (30 s). Raise it for tools
+    # that legitimately run long, e.g. image generation.
+    request_timeout_s: float | None = None
+
     # container fields (required when transport == "container")
     image: str | None = None
     # "per-identity" → one container per identity (default; the per-user
@@ -317,6 +322,8 @@ class MCPConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_transport_fields(self) -> MCPConfig:
+        if self.request_timeout_s is not None and self.request_timeout_s <= 0:
+            raise ValueError("request_timeout_s must be > 0")
         if self.transport == "stdio":
             missing: list[str] = []
             if not self.command:
@@ -344,6 +351,10 @@ class MCPConfig(BaseModel):
             if self.container_host is not None:
                 raise ValueError(
                     "transport=stdio: field 'container_host' is container-only"
+                )
+            if self.request_timeout_s is not None:
+                raise ValueError(
+                    "transport=stdio: field 'request_timeout_s' is http/container-only"
                 )
         elif self.transport == "http":
             missing_http: list[str] = []

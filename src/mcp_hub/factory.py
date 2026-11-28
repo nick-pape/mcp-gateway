@@ -32,6 +32,10 @@ from mcp_fanout import (
     IdentityConfig,
     VolumeMountSpec,
 )
+from mcp_fanout.container_fanout import (
+    DEFAULT_REQUEST_TIMEOUT_S as CONTAINER_DEFAULT_TIMEOUT_S,
+)
+from mcp_fanout.http_fanout import DEFAULT_REQUEST_TIMEOUT_S as HTTP_DEFAULT_TIMEOUT_S
 
 from .approvers.auto import AutoApprover
 from .approvers.ntfy import NtfyApprover
@@ -454,6 +458,14 @@ def _identities_for_http_mcp(
     return out
 
 
+def _request_timeout_s(mcp_config: MCPConfig, default: float) -> float:
+    """Policy's ``request_timeout_s``, else that transport's own default
+    (http 30 s, container 180 s)."""
+    if mcp_config.request_timeout_s is None:
+        return default
+    return mcp_config.request_timeout_s
+
+
 def build_fanout(
     mcp_name: str,
     mcp_config: MCPConfig,
@@ -551,6 +563,7 @@ def build_fanout(
             auth_strategy=strategy,
             identities=ordered_identities,
             http_client=http_client,
+            request_timeout_s=_request_timeout_s(mcp_config, HTTP_DEFAULT_TIMEOUT_S),
         )
 
     # container transport
@@ -629,6 +642,7 @@ def build_fanout(
         eviction_interval_s=mcp_config.eviction_interval_s,
         container_host=mcp_config.container_host or DEFAULT_CONTAINER_HOST,
         http_client=http_client,
+        request_timeout_s=_request_timeout_s(mcp_config, CONTAINER_DEFAULT_TIMEOUT_S),
     )
 
 

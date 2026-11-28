@@ -125,6 +125,9 @@ mcps:
     url: http://mcp-searxng-enhanced:8000/mcp
     auth:
       type: none
+    # Optional, http and container only: per-request read timeout in seconds.
+    # Defaults: 30 (http), 180 (container). Raise it for slow tools.
+    # request_timeout_s: 60
 
   # ── HTTP MCP with per-identity bearer + as-agent ──
   # An HTTP upstream that authenticates each caller with its own bearer token

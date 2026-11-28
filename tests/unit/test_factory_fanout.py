@@ -490,3 +490,68 @@ def test_build_fanout_container_requires_oidc_discovery_url(tmp_path: Path) -> N
             auth_config=cfg.auth,
             docker_client=object(),
         )
+
+
+def _outline_raw(**extra: object) -> dict[str, object]:
+    raw = copy.deepcopy(MINIMAL)
+    raw["mcps"]["outline"] = {  # type: ignore[index]
+        "transport": "http",
+        "url": "https://outline.example/mcp",
+        "auth": {"type": "none"},
+        **extra,
+    }
+    raw["identities"]["ironclaw"]["allowed_tools"].append("outline_*")  # type: ignore[index]
+    return raw
+
+
+def test_build_fanout_http_threads_request_timeout(tmp_path: Path) -> None:
+    """A configured `request_timeout_s` reaches the HttpFanout."""
+    cfg = HubConfig.model_validate(_outline_raw(request_timeout_s=330))
+    fanout = build_fanout(
+        "outline", cfg.mcps["outline"], identities=cfg.identities,
+        secret_backend=EnvSecretBackend(), runtime_dir=tmp_path,
+    )
+    assert isinstance(fanout, HttpFanout)
+    assert fanout._request_timeout_s == 330
+
+
+def test_build_fanout_http_default_request_timeout(tmp_path: Path) -> None:
+    from mcp_fanout.http_fanout import DEFAULT_REQUEST_TIMEOUT_S
+
+    cfg = HubConfig.model_validate(_outline_raw())
+    fanout = build_fanout(
+        "outline", cfg.mcps["outline"], identities=cfg.identities,
+        secret_backend=EnvSecretBackend(), runtime_dir=tmp_path,
+    )
+    assert isinstance(fanout, HttpFanout)
+    assert fanout._request_timeout_s == DEFAULT_REQUEST_TIMEOUT_S
+
+
+def test_build_fanout_container_threads_request_timeout(tmp_path: Path) -> None:
+    from mcp_fanout import ContainerFanout
+
+    raw = _container_minimal_raw()
+    raw["mcps"]["heb"]["request_timeout_s"] = 120  # type: ignore[index]
+    cfg = HubConfig.model_validate(raw)
+    fanout = build_fanout(
+        "heb", cfg.mcps["heb"], identities=cfg.identities,
+        secret_backend=EnvSecretBackend(), runtime_dir=tmp_path,
+        auth_config=cfg.auth, docker_client=object(),
+    )
+    assert isinstance(fanout, ContainerFanout)
+    assert fanout._request_timeout_s == 120
+
+
+def test_build_fanout_container_keeps_its_own_default_timeout(tmp_path: Path) -> None:
+    """Unset, a container MCP keeps ContainerFanout's 180 s, not http's 30 s."""
+    from mcp_fanout import ContainerFanout
+    from mcp_fanout.container_fanout import DEFAULT_REQUEST_TIMEOUT_S
+
+    cfg = HubConfig.model_validate(_container_minimal_raw())
+    fanout = build_fanout(
+        "heb", cfg.mcps["heb"], identities=cfg.identities,
+        secret_backend=EnvSecretBackend(), runtime_dir=tmp_path,
+        auth_config=cfg.auth, docker_client=object(),
+    )
+    assert isinstance(fanout, ContainerFanout)
+    assert fanout._request_timeout_s == DEFAULT_REQUEST_TIMEOUT_S

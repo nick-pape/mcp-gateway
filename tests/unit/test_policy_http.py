@@ -283,3 +283,30 @@ def test_http_mcp_rejects_volumes_field() -> None:
     }
     with pytest.raises(Exception, match="container-only"):
         MCPConfig.model_validate(bad)
+
+
+def test_http_mcp_request_timeout_defaults_to_none() -> None:
+    raw = copy.deepcopy(MINIMAL)
+    raw["mcps"]["outline"] = _http_mcp()  # type: ignore[index]
+    raw["identities"]["ironclaw"]["allowed_tools"].append("outline_*")  # type: ignore[index]
+    assert HubConfig.model_validate(raw).mcps["outline"].request_timeout_s is None
+
+
+def test_http_mcp_accepts_request_timeout() -> None:
+    entry = _http_mcp()
+    entry["request_timeout_s"] = 330
+    assert MCPConfig.model_validate(entry).request_timeout_s == 330
+
+
+def test_request_timeout_must_be_positive() -> None:
+    entry = _http_mcp()
+    entry["request_timeout_s"] = 0
+    with pytest.raises(ValueError, match="request_timeout_s must be > 0"):
+        MCPConfig.model_validate(entry)
+
+
+def test_stdio_mcp_rejects_request_timeout() -> None:
+    raw = copy.deepcopy(MINIMAL)
+    raw["mcps"]["technitium"]["request_timeout_s"] = 60  # type: ignore[index]
+    with pytest.raises(ValueError, match="request_timeout_s"):
+        HubConfig.model_validate(raw)
