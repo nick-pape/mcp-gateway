@@ -38,8 +38,9 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastmcp import FastMCP
-from mcp.types import TextContent
-from pydantic import Field
+from fastmcp.tools.tool import ToolResult
+from mcp.types import ContentBlock, TextContent
+from pydantic import Field, TypeAdapter, ValidationError
 
 from mcp_fanout import ContainerFanout, Fanout, HttpFanout
 
@@ -324,7 +325,7 @@ class Hub:
         # Signature of KEYWORD_ONLY params (matching the upstream tool's
         # input schema) passes validation AND tells FastMCP what arg
         # names to extract from the call's `arguments` dict.
-        async def handler(**arguments: Any) -> str:
+        async def handler(**arguments: Any) -> str | ToolResult:
             from fastmcp.server.dependencies import get_context
 
             ctx = get_context()
@@ -384,15 +385,7 @@ class Hub:
                     f"{ErrorCode.BACKEND_CHILD_DEAD}: upstream "
                     f"{mcp_name}/{upstream_name}: {err.get('message', err)}"
                 )
-            result = response.get("result", {})
-            content = result.get("content", [])
-            if isinstance(content, list) and content:
-                first = content[0]
-                if isinstance(first, dict) and first.get("type") == "text":
-                    return str(first.get("text", ""))
-            import json as _json
-
-            return _json.dumps(result, separators=(",", ":"))
+            return _relay_result(response.get("result", {}))
 
         # Forge the signature: one KEYWORD_ONLY param per upstream-tool input
         # property. FastMCP's validator only rejects VAR_POSITIONAL / VAR_KEYWORD
@@ -466,6 +459,39 @@ async def _fanout_call(
 
 
 # ---------------------------------------------------------------------------
+_CONTENT_BLOCKS: TypeAdapter[ContentBlock] = TypeAdapter(ContentBlock)
+
+
+def _relay_result(result: dict[str, Any]) -> str | ToolResult:
+    """Turn an upstream ``tools/call`` result into what the hub returns.
+
+    The common case, a single text block, stays a plain string. A result with
+    several blocks or non-text ones (an image, a resource link) is relayed
+    block for block as a :class:`ToolResult`, so nothing the upstream sent is
+    dropped; its structured ``result`` (the hub's tools declare a string
+    output schema) is the text blocks joined. Anything that isn't a valid
+    content list falls back to the result serialized as JSON text.
+
+    ``isError`` is not relayed (pre-existing behaviour): an upstream error
+    result reaches the caller as its text.
+    """
+    content = result.get("content", [])
+    if isinstance(content, list) and content:
+        first = content[0]
+        if len(content) == 1 and isinstance(first, dict) and first.get("type") == "text":
+            return str(first.get("text", ""))
+        try:
+            blocks = [_CONTENT_BLOCKS.validate_python(b) for b in content]
+        except ValidationError:
+            logger.warning("upstream result has malformed content; relaying as JSON")
+        else:
+            text = "\n".join(b.text for b in blocks if isinstance(b, TextContent))
+            return ToolResult(content=blocks, structured_content={"result": text})
+    import json as _json
+
+    return _json.dumps(result, separators=(",", ":"))
+
+
 # TextContent helper export to satisfy mypy that we use it
 # ---------------------------------------------------------------------------
 
