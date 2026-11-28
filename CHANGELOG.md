@@ -7,6 +7,9 @@ follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 ## [Unreleased]
 
 ### Added
+- Per-MCP `request_timeout_s` in `policy.yaml` (http and container transports):
+  the read timeout for calls to that upstream. Unset keeps the transport
+  default (30 s http, 180 s container).
 - Pluggable `SecretBackend` registry (`mcp_hub.secret_backends`) with built-in
   `env`, `file` (SOPS/age-friendly), and `bao` adapters; third-party adapters via
   entry points or dotted path.
