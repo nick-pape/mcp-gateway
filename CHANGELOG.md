@@ -6,6 +6,11 @@ follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 
 ## [Unreleased]
 
+### Fixed
+- Tool results are relayed block for block: a result with several content
+  blocks or non-text ones (image, resource_link) used to be cut to its first
+  text block. A single text block is still returned as a plain string.
+
 ### Added
 - Per-MCP `request_timeout_s` in `policy.yaml` (http and container transports):
   the read timeout for calls to that upstream. Unset keeps the transport
