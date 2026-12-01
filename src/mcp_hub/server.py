@@ -462,6 +462,37 @@ async def _fanout_call(
 _CONTENT_BLOCKS: TypeAdapter[ContentBlock] = TypeAdapter(ContentBlock)
 
 
+# ``[IMAGE:data:image/png;base64,...]``: how an upstream that can only return
+# text (Home Assistant's MCP server: a script's response is JSON text) hands
+# over a picture. Relayed as text it reaches the model as tens of thousands of
+# base64 tokens and is never seen as an image (a 54 KB card snapshot cost
+# Snoop +41k prompt tokens and 9 s, 2026-12-01), so each one becomes an MCP
+# image block, which agent runtimes attach as an actual image.
+_INLINE_IMAGE = re.compile(r"\[IMAGE:data:(image/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)\]")
+_INLINE_IMAGE_MAX = 4
+_INLINE_IMAGE_MAX_B64 = 8 * 1024 * 1024
+
+
+def _lift_inline_images(content: list[Any]) -> list[Any]:
+    """Moves inline data-URI image markers out of text blocks into image blocks."""
+    out: list[Any] = []
+    images: list[dict[str, str]] = []
+    for block in content:
+        is_text = isinstance(block, dict) and block.get("type") == "text"
+        if not (is_text and "[IMAGE:data:image/" in str(block.get("text", ""))):
+            out.append(block)
+            continue
+
+        def lift(m: re.Match[str]) -> str:
+            if len(images) >= _INLINE_IMAGE_MAX or len(m.group(2)) > _INLINE_IMAGE_MAX_B64:
+                return "[image omitted: too many or too large]"
+            images.append({"type": "image", "mimeType": m.group(1), "data": m.group(2)})
+            return f"[image {len(images)} attached]"
+
+        out.append({**block, "text": _INLINE_IMAGE.sub(lift, str(block["text"]))})
+    return out + images
+
+
 def _relay_result(result: dict[str, Any]) -> str | ToolResult:
     """Turn an upstream ``tools/call`` result into what the hub returns.
 
@@ -477,6 +508,7 @@ def _relay_result(result: dict[str, Any]) -> str | ToolResult:
     """
     content = result.get("content", [])
     if isinstance(content, list) and content:
+        content = _lift_inline_images(content)
         first = content[0]
         if len(content) == 1 and isinstance(first, dict) and first.get("type") == "text":
             return str(first.get("text", ""))
