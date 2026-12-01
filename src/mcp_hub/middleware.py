@@ -21,7 +21,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Any
 
 from fastmcp.server.context import Context
@@ -124,8 +124,11 @@ class ToolCurationMiddleware(Middleware):
     a tool the LLM was told it could use).
     """
 
-    def __init__(self, policy: Policy) -> None:
+    def __init__(self, policy: Policy, justification_tools: Collection[str] = ()) -> None:
         self._policy = policy
+        # Tools whose ``justification`` parameter the hub added: shown (and
+        # required) only to identities that must get the call approved.
+        self._justification_tools = justification_tools
 
     async def on_list_tools(
         self,
@@ -138,7 +141,24 @@ class ToolCurationMiddleware(Middleware):
             # No identity set (e.g. stdio test transport with no auth
             # middleware). Return nothing rather than fall open.
             return []
-        return [t for t in tools if self._policy.is_tool_allowed(identity, t.name)]
+        return [
+            self._justification_for(identity, t)
+            for t in tools
+            if self._policy.is_tool_allowed(identity, t.name)
+        ]
+
+    def _justification_for(self, identity: str, tool: Tool) -> Tool:
+        if tool.name not in self._justification_tools:
+            return tool
+        params = dict(tool.parameters or {})
+        props = dict(params.get("properties") or {})
+        required = [r for r in params.get("required") or [] if r != "justification"]
+        if self._policy.needs_justification(identity, tool.name):
+            required.append("justification")
+        else:
+            props.pop("justification", None)
+        params = {**params, "properties": props, "required": required}
+        return tool.model_copy(update={"parameters": params})
 
 
 # ---------------------------------------------------------------------------

@@ -118,6 +118,8 @@ class Hub:
         runtime_dir: Path,
     ) -> None:
         self._policy = policy
+        # Tools the hub added a ``justification`` parameter to (see _register_tool).
+        self.justification_tools: set[str] = set()
         self._secret_backend = secret_backend
         self._approver = approver
         self._validator = validator
@@ -207,7 +209,7 @@ class Hub:
         # (first-added wraps outer-most). Audit wraps last so it can
         # log success/failure of the whole chain.
         self.mcp.add_middleware(IdentityMiddleware(self._validator))
-        self.mcp.add_middleware(ToolCurationMiddleware(self._policy))
+        self.mcp.add_middleware(ToolCurationMiddleware(self._policy, self.justification_tools))
         # Pull HITL timeout from approver config (policy.yaml's
         # approver.config.timeout_default_s). Falls back to 120s if absent.
         approver_cfg = self._policy.config.approver.config or {}
@@ -293,14 +295,15 @@ class Hub:
         input_schema["properties"] = dict(input_schema.get("properties", {}))
         input_schema["required"] = list(input_schema.get("required", []))
 
-        # If this tool resolves to push-approve for any identity, the
-        # agent MUST send a justification with the call. Inject it as a
-        # required string parameter at the gateway level so the schema
-        # the agent sees includes it. Auto-approve callers never see
-        # the field validated (HITL middleware only enforces it on
-        # push-approve), so headless agents stay simple.
+        # If an identity allowed this tool must get it approved, that caller
+        # has to send a justification. Register it as an OPTIONAL parameter
+        # (HITLMiddleware rejects a push-approve call without one), and let
+        # ToolCurationMiddleware show it, required, only to identities that
+        # need it: everyone else never sees the field (it cost every call
+        # tokens to write, for nobody to read).
         gates_hitl = self._policy.is_tool_ever_push_approved(prefixed_name)
         if gates_hitl and "justification" not in input_schema["properties"]:
+            self.justification_tools.add(prefixed_name)
             input_schema["properties"]["justification"] = {
                 "type": "string",
                 "description": (
@@ -311,8 +314,6 @@ class Hub:
                     "likely be rejected; reference concrete intent."
                 ),
             }
-            if "justification" not in input_schema["required"]:
-                input_schema["required"].append("justification")
 
         # Python names for the forged signature below; properties that aren't
         # identifiers (e.g. `from`) are renamed and mapped back in the handler.
