@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 from mcp_hub.approvers.auto import AutoApprover
 from mcp_hub.approvers.reject import RejectApprover
@@ -132,7 +133,7 @@ def test_args_summary_truncates() -> None:
 
 async def _list_tools_via_middleware(
     middleware: ToolCurationMiddleware,
-    upstream_tools: list[_StubTool],
+    upstream_tools: list[Any],
     identity: str | None,
 ) -> list[Any]:
     """Drive on_list_tools with a stub call_next that returns upstream_tools."""
@@ -583,3 +584,52 @@ async def test_audit_emits_error_on_mcp_error(policy: Policy) -> None:
     parsed = json.loads(sink.getvalue().strip().splitlines()[0])
     assert parsed["status"] == "error"
     assert parsed["error_code"] == "POLICY_HITL_TIMEOUT"
+
+
+# ---------------------------------------------------------------------------
+# justification: only for identities that must get the call approved
+# ---------------------------------------------------------------------------
+
+
+class _SchemaTool(BaseModel):
+    """Enough of fastmcp's Tool (a pydantic model) for the justification rewrite."""
+
+    name: str
+    parameters: dict[str, Any]
+
+
+def _with_justification(name: str) -> _SchemaTool:
+    return _SchemaTool(
+        name=name,
+        parameters={
+            "type": "object",
+            "properties": {"zone": {"type": "string"}, "justification": {"type": "string"}},
+            "required": ["zone"],
+        },
+    )
+
+
+async def test_justification_shown_and_required_only_where_push_approve() -> None:
+    from tests.unit.test_policy import _hitl_policy
+
+    policy = _hitl_policy({"technitium_dns_delete_*": "push-approve"})
+    gated, plain = "technitium_dns_delete_record", "technitium_dns_list"
+    assert policy.needs_justification("ironclaw", gated)
+    assert not policy.needs_justification("ironclaw", plain)
+    middleware = ToolCurationMiddleware(policy, {gated, plain})
+    tools = [_with_justification(gated), _with_justification(plain)]
+    listed = await _list_tools_via_middleware(middleware, tools, "ironclaw")
+    out = {t.name: t for t in listed}
+    assert "justification" in out[gated].parameters["properties"]
+    assert "justification" in out[gated].parameters["required"]
+    assert "justification" not in out[plain].parameters["properties"]
+    assert "justification" not in out[plain].parameters["required"]
+    # The shared registered schema is not mutated.
+    assert "justification" in tools[1].parameters["properties"]
+
+
+async def test_upstream_justification_param_is_left_alone(policy: Policy) -> None:
+    """A tool whose own schema has 'justification' (not hub-added) keeps it."""
+    tool = _with_justification("technitium_dns_list")
+    out = await _list_tools_via_middleware(ToolCurationMiddleware(policy, set()), [tool], "ironclaw")
+    assert "justification" in out[0].parameters["properties"]

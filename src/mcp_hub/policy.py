@@ -729,14 +729,24 @@ class Policy:
         return dict(forced)
 
     def is_tool_ever_push_approved(self, tool: str) -> bool:
-        """True if ANY identity's policy resolves ``tool`` to push-approve.
+        """True if ANY identity allowed ``tool`` resolves it to push-approve.
 
         Used by the registration phase in :class:`mcp_hub.server.Hub` to
         decide whether to inject a required ``justification`` parameter
         into the tool's input schema. Tools that are auto-approve for
         every identity don't need the parameter.
         """
-        for identity_name in self._config.identities:
-            if self.hitl_decision(identity_name, tool) == HITLAction.PUSH_APPROVE:
-                return True
-        return False
+        return any(self.needs_justification(name, tool) for name in self._config.identities)
+
+    def needs_justification(self, identity_name: str, tool: str) -> bool:
+        """True if ``identity`` may call ``tool`` and it is push-approve for them.
+
+        Only then does the caller have to write a ``justification``. An identity
+        not allowed the tool never calls it, so its push-approve default must
+        not put the field on everyone's schema (it did: recipe-agent's default
+        made Snoop justify every Home Assistant call, 2026-12-01).
+        """
+        return (
+            self.is_tool_allowed(identity_name, tool)
+            and self.hitl_decision(identity_name, tool) == HITLAction.PUSH_APPROVE
+        )

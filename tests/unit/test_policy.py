@@ -446,3 +446,22 @@ def test_tool_arg_overrides_accepts_glob_matching_tool() -> None:
         {"technitium_dns_list": {"limit": 5}}
     )
     assert policy.tool_arg_overrides("ironclaw", "technitium_dns_list") == {"limit": 5}
+
+
+def test_push_approve_default_of_an_identity_not_allowed_the_tool_needs_no_justification() -> None:
+    """recipe-agent's push-approve default put 'justification' on every Home
+    Assistant tool, which only Snoop (auto-approve) may call (2026-12-01)."""
+    import copy
+
+    raw = copy.deepcopy(MINIMAL)
+    raw["identities"]["strict-bot"] = {  # type: ignore[index]
+        "aud": "mcp-strict-bot",
+        "uid_base": 1003,
+        "allowed_tools": ["technitium_dhcp_*"],
+        "hitl": {"defaults": "push-approve"},
+        "secrets": {"technitium": {"path": "x", "field": "api_token"}},
+    }
+    policy = Policy(HubConfig.model_validate(raw))
+    assert not policy.needs_justification("strict-bot", "technitium_dns_list")  # not allowed
+    assert policy.needs_justification("strict-bot", "technitium_dhcp_list")
+    assert policy.is_tool_ever_push_approved("technitium_dhcp_list") is True
