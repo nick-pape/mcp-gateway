@@ -114,4 +114,5 @@ def test_inline_images_are_capped() -> None:
     out = _relay_result({"content": [{"type": "text", "text": marker * 6}]})
     assert not isinstance(out, str)
     assert sum(isinstance(b, ImageContent) for b in out.content) == 4
-    assert "omitted" in out.content[0].text
+    first = out.content[0]
+    assert isinstance(first, TextContent) and "omitted" in first.text
