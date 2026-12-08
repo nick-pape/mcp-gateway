@@ -254,3 +254,23 @@ async def test_close_deletes_open_sessions() -> None:
 
     assert sorted(s or "" for s in upstream.deleted) == ["s1", "s2"]
     assert upstream.sessions == {}
+
+
+async def test_concurrent_calls_get_distinct_upstream_ids() -> None:
+    """The hub forwards every call with id 1; concurrent calls share one upstream
+    session per identity, and an MCP server answers only one of two in-flight
+    requests with the same id (the other hung until the client timed out).
+    Each upstream request gets its own id; the caller's id comes back."""
+    upstream = _StatefulUpstream()
+    fanout = _make_session_fanout(upstream)
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "t", "arguments": {}}}
+    try:
+        await fanout.start_eager_or_die()
+        results = await asyncio.gather(*(fanout.call(identity="a", request=call) for _ in range(3)))
+    finally:
+        await fanout.close()
+
+    ids = [json.loads(r.content)["id"] for r in upstream.posts("tools/call")]
+    assert len(ids) == 3 and len(set(ids)) == 3
+    assert [r["id"] for r in results] == [1, 1, 1]
+    assert call["id"] == 1  # the caller's request is not modified

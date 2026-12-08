@@ -34,6 +34,7 @@ because it shares the public API surface; tests import both via
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 from collections.abc import Sequence
 from contextlib import suppress
@@ -137,6 +138,10 @@ class HttpFanout:
         self._session_mode: bool = False
         self._sessions: dict[str, str] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
+        # JSON-RPC ids for upstream requests: unique per fanout. Callers may all
+        # send the same id; concurrent requests in one upstream session must
+        # not share one, or the upstream answers only one of them.
+        self._next_id = itertools.count(1)
 
     @property
     def mcp_name(self) -> str:
@@ -386,6 +391,16 @@ class HttpFanout:
                 f"registered: {sorted(self._identities)}"
             )
         ctx = request_context or {}
+        if "id" in request:
+            caller_id = request["id"]
+            request = {**request, "id": next(self._next_id)}
+            response = await self._call(identity=identity, request=request, ctx=ctx)
+            return {**response, "id": caller_id} if "id" in response else response
+        return await self._call(identity=identity, request=request, ctx=ctx)
+
+    async def _call(
+        self, *, identity: str, request: dict[str, Any], ctx: dict[str, Any]
+    ) -> dict[str, Any]:
         if not self._session_mode:
             return await self._post_jsonrpc(identity=identity, request=request, request_context=ctx)
         session_id = await self._ensure_session(identity=identity, request_context=ctx)
