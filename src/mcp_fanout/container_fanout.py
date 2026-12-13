@@ -496,7 +496,7 @@ class ContainerFanout:
                 "method": "initialize",
                 "params": {
                     "protocolVersion": "2025-06-18",
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {}, "resources": {}},
                     "clientInfo": {
                         "name": "mcp-fanout-container",
                         "version": "0.0.0",

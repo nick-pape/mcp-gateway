@@ -27,8 +27,12 @@ Slack, …) or with zero external infrastructure.
     (`host.docker.internal` by default; set it for rootless/Podman/k8s). The
     per-identity UID range is a build ARG (`UID_BASE`/`UID_COUNT`) for rootless
     subuid maps. **stdio and http need no Docker** — prefer them when you can.
-- **Middleware chain** — identity (JWT) → tool curation (per-identity allowlist)
-  → HITL gate → audit.
+- **Resources (read-only)** — each backend's resources and resource templates
+  are listed under `<mcp>+<upstream-uri>` (`heb://cart` → `heb+heb://cart`) and
+  read through the same per-identity worker. Per-identity `allowed_resources`
+  globs decide who sees what (default: nothing). No subscriptions yet.
+- **Middleware chain** — identity (JWT) → tool/resource curation (per-identity
+  allowlists) → HITL gate → audit → resource reads.
 
 See [`architecture.md`](./architecture.md) for the full design.
 

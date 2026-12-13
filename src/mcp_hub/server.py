@@ -8,9 +8,11 @@ The :class:`Hub` class:
    per fanout.
 3. Registers each tool with FastMCP under the prefix ``<mcp_name>_``.
    Each tool's handler routes through the Fanout for per-identity
-   dispatch.
-4. Installs the middleware chain (identity, curation, HITL, audit)
-   in order.
+   dispatch. Lists each backend's resources and resource templates under
+   hub URIs ``<mcp_name>+<upstream-uri>`` (read-only; see
+   :mod:`mcp_hub.resources`).
+4. Installs the middleware chain (identity, curation, HITL, audit,
+   resource reads) in order.
 5. Exposes the FastMCP app for ``run(transport="http", ...)``.
 
 Per-identity multi-tenancy: the Fanout (Phase 2) holds N stdio children
@@ -39,8 +41,10 @@ from typing import Annotated, Any
 
 from fastmcp import FastMCP
 from fastmcp.tools.tool import ToolResult
-from mcp.types import ContentBlock, TextContent
-from pydantic import Field, TypeAdapter, ValidationError
+from mcp import McpError
+from mcp.server.lowlevel.helper_types import ReadResourceContents
+from mcp.types import INTERNAL_ERROR, Annotations, ContentBlock, ErrorData, TextContent
+from pydantic import AnyUrl, Field, TypeAdapter, ValidationError
 
 from mcp_fanout import ContainerFanout, Fanout, HttpFanout
 
@@ -54,9 +58,19 @@ from .middleware import (
     AuditMiddleware,
     HITLMiddleware,
     IdentityMiddleware,
+    ResourceReadMiddleware,
     ToolCurationMiddleware,
 )
 from .policy import Policy
+from .resources import (
+    ProxiedResource,
+    ProxiedResourceTemplate,
+    ResourceRoute,
+    contents_from_upstream,
+    is_scheme_safe,
+    to_hub_uri,
+    uri_template_matches,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +140,9 @@ class Hub:
         self._audit = audit
         self._runtime_dir = runtime_dir
         self._fanouts: dict[str, FanoutLike] = {}
+        # Proxied upstream resources, by hub URI, and resource templates.
+        self._resources: dict[str, ProxiedResource] = {}
+        self._templates: list[ProxiedResourceTemplate] = []
         # FastMCP app — middleware installed at __init__ so tests can drive
         # it before start() is called.
         self.mcp = FastMCP(
@@ -179,8 +196,9 @@ class Hub:
         except Exception:
             await self.close()
             raise
-        # 3. Discover tools from each fanout and register with FastMCP.
-        await self._register_all_tools()
+        # 3. Discover tools and resources from each fanout and register
+        #    them with FastMCP.
+        await self._register_all()
 
     async def close(self) -> None:
         """Tear down all fanouts. Idempotent."""
@@ -218,14 +236,18 @@ class Hub:
             HITLMiddleware(self._policy, self._approver, default_timeout_s=hitl_timeout)
         )
         self.mcp.add_middleware(AuditMiddleware(self._audit, self._policy))
+        # Innermost: answers resources/read itself (inside audit, so refused
+        # and failed reads are audited).
+        self.mcp.add_middleware(ResourceReadMiddleware(self._policy, self))
 
-    async def _register_all_tools(self) -> None:
-        """Discover and register tools from each running fanout.
+    async def _register_all(self) -> None:
+        """Discover and register tools and resources from each running fanout.
 
         For each fanout: pick the first identity, query its child for
         ``tools/list``, and register each returned tool with FastMCP
         under the prefix ``<mcp_name>_``. The handler routes through the
-        Fanout using the per-request identity from context state.
+        Fanout using the per-request identity from context state. Then the
+        same for resources (:meth:`_register_resources`).
 
         The hub doesn't have a per-identity JWT at boot — IdentityMiddleware
         only populates ``request_context.bearer_token`` for inbound user
@@ -275,6 +297,198 @@ class Hub:
             upstream_tools = list_response.get("result", {}).get("tools", [])
             for tool_def in upstream_tools:
                 self._register_one_tool(mcp_name, fanout, tool_def)
+            await self._register_resources(mcp_name, fanout, boot_request_context)
+
+    # -----------------------------------------------------------------------
+    # Resources (read-only)
+    # -----------------------------------------------------------------------
+
+    async def _register_resources(
+        self, mcp_name: str, fanout: FanoutLike, request_context: dict[str, Any]
+    ) -> None:
+        """List an upstream's resources and templates under hub URIs.
+
+        Asks the fanout's first identity, like tool discovery. An upstream
+        that doesn't do resources (``-32601``, any error, or a failed call)
+        just has none; boot goes on.
+        """
+        if not is_scheme_safe(mcp_name):
+            logger.warning(
+                "resources: MCP name %r can't prefix a URI scheme; its resources "
+                "are not proxied",
+                mcp_name,
+            )
+            return
+        identity = next(iter(fanout.identities))
+        resources = await self._list_upstream(
+            mcp_name, fanout, identity, "resources/list", "resources", request_context
+        )
+        templates = await self._list_upstream(
+            mcp_name,
+            fanout,
+            identity,
+            "resources/templates/list",
+            "resourceTemplates",
+            request_context,
+        )
+        for res_def in resources:
+            self._register_one_resource(mcp_name, res_def)
+        for tpl_def in templates:
+            self._register_one_template(mcp_name, tpl_def)
+        if resources or templates:
+            logger.info(
+                "resources: %s has %d resources, %d templates",
+                mcp_name,
+                len(resources),
+                len(templates),
+            )
+
+    async def _list_upstream(
+        self,
+        mcp_name: str,
+        fanout: FanoutLike,
+        identity: str,
+        method: str,
+        key: str,
+        request_context: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """All pages of an upstream ``*/list`` call; [] if it isn't supported."""
+        items: list[dict[str, Any]] = []
+        cursor: str | None = None
+        for _ in range(_MAX_LIST_PAGES):
+            request: dict[str, Any] = {"jsonrpc": "2.0", "id": 1, "method": method}
+            if cursor is not None:
+                request["params"] = {"cursor": cursor}
+            try:
+                response = await _fanout_call(
+                    fanout, identity=identity, request=request, request_context=request_context
+                )
+            except Exception as exc:
+                logger.warning("resources: %s %s failed: %s", mcp_name, method, exc)
+                return []
+            if "error" in response:
+                logger.debug("resources: %s has no %s: %s", mcp_name, method, response["error"])
+                return []
+            result = response.get("result") or {}
+            items.extend(i for i in result.get(key) or [] if isinstance(i, dict))
+            cursor = result.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor:
+                return items
+        logger.warning(
+            "resources: %s %s: stopped after %d pages", mcp_name, method, _MAX_LIST_PAGES
+        )
+        return items
+
+    def _register_one_resource(self, mcp_name: str, res_def: dict[str, Any]) -> None:
+        upstream_uri = res_def.get("uri")
+        if not isinstance(upstream_uri, str):
+            return
+        try:
+            resource = ProxiedResource(
+                uri=AnyUrl(to_hub_uri(mcp_name, upstream_uri)),
+                mcp_name=mcp_name,
+                upstream_uri=upstream_uri,
+                **_listing_fields(res_def, default_name=upstream_uri),
+            )
+        except ValidationError as exc:
+            logger.warning(
+                "resources: %s resource %r skipped: not a valid hub URI (%s)",
+                mcp_name,
+                upstream_uri,
+                exc.errors()[0].get("msg"),
+            )
+            return
+        self._resources[resource.key] = resource
+        self.mcp.add_resource(resource)
+
+    def _register_one_template(self, mcp_name: str, tpl_def: dict[str, Any]) -> None:
+        upstream_template = tpl_def.get("uriTemplate")
+        if not isinstance(upstream_template, str):
+            return
+        try:
+            template = ProxiedResourceTemplate(
+                uri_template=to_hub_uri(mcp_name, upstream_template),
+                mcp_name=mcp_name,
+                upstream_uri_template=upstream_template,
+                parameters={},
+                **_listing_fields(tpl_def, default_name=upstream_template),
+            )
+        except ValidationError as exc:
+            logger.warning(
+                "resources: %s template %r skipped (%s)",
+                mcp_name,
+                upstream_template,
+                exc.errors()[0].get("msg"),
+            )
+            return
+        self._templates.append(template)
+        self.mcp.add_template(template)
+
+    def resolve_resource(self, hub_uri: str) -> ResourceRoute | None:
+        """Where a read of ``hub_uri`` goes, or None if no upstream lists it."""
+        resource = self._resources.get(hub_uri)
+        if resource is not None:
+            return ResourceRoute(resource.mcp_name, resource.upstream_uri, (hub_uri,))
+        for template in self._templates:
+            prefix = to_hub_uri(template.mcp_name, "")
+            if hub_uri.startswith(prefix) and uri_template_matches(
+                template.uri_template, hub_uri
+            ):
+                return ResourceRoute(
+                    template.mcp_name,
+                    hub_uri[len(prefix) :],
+                    (hub_uri, template.uri_template),
+                )
+        return None
+
+    async def read_resource(
+        self,
+        route: ResourceRoute,
+        *,
+        identity: str,
+        request_context: dict[str, Any],
+    ) -> list[ReadResourceContents]:
+        """Forward ``resources/read`` with the upstream URI, as ``identity``."""
+        fanout = self._fanouts[route.mcp_name]
+        try:
+            response = await _fanout_call(
+                fanout,
+                identity=identity,
+                request={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "resources/read",
+                    "params": {"uri": route.upstream_uri},
+                },
+                request_context=request_context,
+            )
+        except Exception as exc:
+            raise McpError(
+                ErrorData(
+                    code=INTERNAL_ERROR,
+                    message=f"{ErrorCode.BACKEND_UNREACHABLE}: upstream "
+                    f"{route.mcp_name} resources/read: {exc}",
+                )
+            ) from exc
+        if "error" in response:
+            err = response["error"] if isinstance(response["error"], dict) else {}
+            code = err.get("code")
+            raise McpError(
+                ErrorData(
+                    code=code if isinstance(code, int) else INTERNAL_ERROR,
+                    message=f"{ErrorCode.BACKEND_ERROR}: upstream {route.mcp_name}: "
+                    f"{err.get('message', response['error'])}",
+                )
+            )
+        try:
+            return contents_from_upstream(response.get("result") or {})
+        except ValueError as exc:
+            raise McpError(
+                ErrorData(
+                    code=INTERNAL_ERROR,
+                    message=f"{ErrorCode.BACKEND_ERROR}: upstream {route.mcp_name}: {exc}",
+                )
+            ) from exc
 
     def _register_one_tool(
         self, mcp_name: str, fanout: FanoutLike, tool_def: dict[str, Any]
@@ -429,6 +643,22 @@ class Hub:
         # actual tool schema so the LLM sees correct field names/types.
         tool.parameters = input_schema
         self.mcp._tool_manager.add_tool(tool)  # noqa: SLF001
+
+
+# Upper bound on pages fetched from an upstream's resources/*list at boot.
+_MAX_LIST_PAGES = 100
+
+
+def _listing_fields(defn: dict[str, Any], *, default_name: str) -> dict[str, Any]:
+    """The listing fields of an upstream resource or template, for FastMCP."""
+    fields: dict[str, Any] = {"name": defn.get("name") or default_name}
+    for src, dst in (("title", "title"), ("description", "description"), ("mimeType", "mime_type")):
+        if isinstance(defn.get(src), str):
+            fields[dst] = defn[src]
+    if isinstance(defn.get("annotations"), dict):
+        with contextlib.suppress(ValidationError):
+            fields["annotations"] = Annotations.model_validate(defn["annotations"])
+    return fields
 
 
 # ---------------------------------------------------------------------------

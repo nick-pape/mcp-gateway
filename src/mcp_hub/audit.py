@@ -97,6 +97,8 @@ class AuditLine:
 
     identity: str | None = None
     tool: str | None = None
+    # Hub resource URI, for resources/read (never the content).
+    uri: str | None = None
     args_hash: str | None = None
     decision: str | None = None
     fanout: str | None = None

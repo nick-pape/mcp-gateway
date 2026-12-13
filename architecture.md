@@ -31,7 +31,8 @@ the middleware chain runs in this order:
 2. **Tool curation** — `list_tools` returns only the tools whose name matches
    that identity's `allowed_tools` globs. Disallowed tools are **invisible** to
    the agent's LLM, never auto-rejected (the "no-oracle" property — see
-   [Security model](#security-model)).
+   [Security model](#security-model)). Resource lists are filtered the same way
+   by `allowed_resources` (see [Resources](#resources-read-only)).
 3. **HITL gate** — on `call_tool`, the per-tool policy decides
    `auto-approve` / `push-approve` / `reject`. `push-approve` blocks on an
    operator acknowledgement via the configured [approver](#human-in-the-loop-hitl).
@@ -333,6 +334,57 @@ Telegram/webhook adapter). The mechanism, with `ntfy` as the worked example:
 Args are hashed in the prompt/audit by default; a per-tool flag unlocks full
 args for debugging.
 
+## Resources (read-only)
+
+Besides tools, the hub proxies each upstream's **resources** and **resource
+templates**. At boot it sends `resources/list` and `resources/templates/list`
+(following `nextCursor`) to each MCP as its first identity, like `tools/list`.
+An upstream that doesn't support them (`-32601`, any error) just has none.
+
+**Hub URIs.** Each upstream URI gets the MCP name and a `+` in front:
+
+| MCP | Upstream URI | Hub URI |
+|---|---|---|
+| `heb` | `heb://cart` | `heb+heb://cart` |
+| `vikunja` | `todos://view{?person}` (template) | `vikunja+todos://view{?person}` |
+| `docs` | `file:///manual.pdf` | `docs+file:///manual.pdf` |
+
+The prefix makes the upstream scheme part of a new scheme (`heb+heb`), so the
+hub URI is still a valid URI. It is reversible: MCP names can't contain `+`
+(the policy loader rejects it), so the text before the first `+` is the MCP and
+the rest is the upstream URI. An MCP whose name isn't a lowercase scheme
+(`[a-z][a-z0-9.-]*`) gets no resources (a warning at boot). Name, title,
+description, mimeType and annotations are kept.
+
+**Reads.** `resources/read` on a hub URI goes to the owning MCP with the
+**original** upstream URI, as the **caller's** identity (same per-identity
+worker and auth as a tool call). Template reads work the same way: the hub
+strips the prefix and the upstream expands the variables. Text and blob
+contents come back unchanged, several blocks included. Every block is reported
+under the hub URI the client asked for.
+
+**Policy.** `allowed_resources` on an identity: globs (`fnmatch`, as for tools)
+over hub URIs. Empty or absent (the default) = no resources.
+
+```yaml
+identities:
+  claude-code-dev:
+    allowed_resources:
+      - "heb+*"                          # everything HEB lists
+      - "vikunja+todos://view{?person}"  # this template, and reads through it
+```
+
+- `resources/list` and `resources/templates/list` show only matching entries
+  (no-oracle, like tools).
+- A read is allowed if a glob matches the hub URI, or the hub URI template it
+  was read through. Otherwise `POLICY_REJECTED`, whether the resource exists or
+  not.
+- Resources are read-only: no HITL. Every read is audited (identity, hub URI,
+  status, duration; never the content), refused reads included.
+
+**Not yet:** `resources/subscribe` and `notifications/resources/updated`,
+`list_changed` (the list is fixed at boot, like tools).
+
 ## Image & deployment
 
 The image is **generic and MCP-agnostic** (`ghcr.io/nick-pape/mcp-gateway`,
@@ -412,6 +464,10 @@ JSONL on stderr → log pipeline (e.g. Promtail → Loki).
 
 Args hashed by default; a per-tool policy flag unlocks full args (debugging only).
 
+A `resources/read` line has `"uri": "heb+heb://cart"` (the hub URI) instead of
+`tool` / `args_hash`; the content is never logged. `resources/list` and
+`resources/templates/list` get a line each, like `tools/list`.
+
 Error-code taxonomy:
 
 - `POLICY_REJECTED` — tool not in the identity's `allowed_tools` (or unknown identity)
@@ -420,6 +476,8 @@ Error-code taxonomy:
 - `AUTH_FAILED` — credential invalid / expired / wrong audience
 - `IDENTITY_UNKNOWN` — credential valid but identity not in `policy.yaml`
 - `BACKEND_CHILD_DEAD` — a stdio child crashed (see `KNOWN_LIMITATIONS.md` #4)
+- `BACKEND_UNREACHABLE` — the call to the upstream failed (resource reads)
+- `BACKEND_ERROR` — the upstream answered with an error (e.g. resource not found)
 - `INTERNAL_ERROR` — gateway bug; alert
 
 ## Appendix: worked example (Authentik, OpenBao, ntfy)
@@ -504,6 +562,8 @@ headline gaps and deliberate non-goals:
   respawn supervision yet.
 - **Scale** — per-(MCP × identity) workers are N×M (#7); no `tools/list`
   pagination (#8); per-call JWT verification cost (#9).
+- **Resource subscriptions** — resources are proxied read-only; no
+  `resources/subscribe` / update notifications yet.
 - **Deliberately out of scope** — admin UI, DB-backed state, LiteLLM
   integration, multi-instance HA, an internal user model (identities come from
   the external auth source), tool-argument schema rewriting.
