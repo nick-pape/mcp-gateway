@@ -15,7 +15,7 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -107,7 +107,7 @@ async def _client(hub: Hub, token: str) -> AsyncIterator[Client[Any]]:
     transport = StreamableHttpTransport(
         "http://hub/mcp",
         headers={"Authorization": f"Bearer {token}"},
-        httpx_client_factory=factory,
+        httpx_client_factory=cast(Any, factory),
     )
     async with app.router.lifespan_context(app), Client(transport) as client:
         yield client

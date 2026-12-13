@@ -14,7 +14,7 @@ import io
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -321,7 +321,7 @@ async def test_register_resources_follows_pagination(policy: Policy) -> None:
 @pytest.mark.parametrize("kind", ["unsupported", "raises"])
 async def test_upstream_without_resources_has_none(policy: Policy, kind: str) -> None:
     hub = _hub(policy)
-    fanout = _ResourceFanout(**{kind: True})
+    fanout = _ResourceFanout(**cast(Any, {kind: True}))
     await hub._register_resources("echo", fanout, {})  # type: ignore[arg-type]
     assert await hub.mcp.get_resources() == {}
     assert await hub.mcp.get_resource_templates() == {}
@@ -511,8 +511,8 @@ async def test_read_unknown_but_disallowed_does_not_leak_existence() -> None:
     policy = _policy_with({"alice": ["echo+echo://static/*"], "bob": []})
     mw = ResourceReadMiddleware(policy, _Router({}))
     with pytest.raises(McpError, match="POLICY_REJECTED"):
-        await mw.on_read_resource(  # type: ignore[arg-type]
-            _ctx("bob", _StubReadParams("echo+echo://anything")), _no_next
+        await mw.on_read_resource(
+            cast(Any, _ctx("bob", _StubReadParams("echo+echo://anything"))), cast(Any, _no_next)
         )
 
 
@@ -520,8 +520,8 @@ async def test_read_unknown_but_allowed_is_not_found() -> None:
     policy = _policy_with({"alice": ["echo+*"], "bob": []})
     mw = ResourceReadMiddleware(policy, _Router({}))
     with pytest.raises(McpError, match="Unknown resource"):
-        await mw.on_read_resource(  # type: ignore[arg-type]
-            _ctx("alice", _StubReadParams("echo+echo://nothing")), _no_next
+        await mw.on_read_resource(
+            cast(Any, _ctx("alice", _StubReadParams("echo+echo://nothing"))), cast(Any, _no_next)
         )
 
 
@@ -529,8 +529,8 @@ async def test_read_without_identity_is_refused() -> None:
     policy = _policy_with({"alice": ["echo+*"], "bob": []})
     mw = ResourceReadMiddleware(policy, _Router({}))
     with pytest.raises(McpError, match="IDENTITY_UNKNOWN"):
-        await mw.on_read_resource(  # type: ignore[arg-type]
-            _ctx(None, _StubReadParams("echo+echo://static/greeting")), _no_next
+        await mw.on_read_resource(
+            cast(Any, _ctx(None, _StubReadParams("echo+echo://static/greeting"))), cast(Any, _no_next)
         )
 
 
@@ -567,7 +567,7 @@ async def test_audit_resource_read_error() -> None:
     ctx = _ctx("bob", _StubReadParams("echo+echo://static/greeting"))
 
     async def call_next(c: Any) -> Any:
-        return await gate.on_read_resource(c, _no_next)
+        return await gate.on_read_resource(c, cast(Any, _no_next))
 
     with pytest.raises(McpError):
         await audit_mw.on_read_resource(ctx, call_next)  # type: ignore[arg-type]
