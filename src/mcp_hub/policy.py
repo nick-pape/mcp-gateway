@@ -474,6 +474,10 @@ class IdentityPolicy(BaseModel):
     # Defaults to delegated so existing identities keep current behavior.
     kind: Literal["delegated", "autonomous"] = "delegated"
     allowed_tools: list[str] = Field(min_length=1)
+    # Globs over hub resource URIs (``<mcp>+<upstream-uri>``, see
+    # mcp_hub.resources), e.g. ``heb+*`` or ``vikunja+todos://view{?person}``.
+    # Empty (the default) = no resources. Read-only: there's no HITL here.
+    allowed_resources: list[str] = Field(default_factory=list)
     hitl: HITLPolicy = Field(default_factory=HITLPolicy)
     # Per-MCP secret refs resolved at stdio/container spawn. Optional — http /
     # container MCPs that get their token via the auth strategy (`path_template`)
@@ -568,6 +572,13 @@ class HubConfig(BaseModel):
                 )
             if not name:
                 raise ValueError("MCP name must be non-empty")
+            # Hub resource URIs are "<mcp>+<upstream-uri>"; the first '+'
+            # separates them, so it can't be part of the name.
+            if "+" in name:
+                raise ValueError(
+                    f"MCP name {name!r} must not contain '+' "
+                    f"(hub resource URIs split on the first '+')."
+                )
         return v
 
 
@@ -644,6 +655,15 @@ class Policy:
                         f"{glob!r} doesn't start with any known MCP name "
                         f"(prefix {prefix!r}); known MCPs: {sorted(mcp_names)}"
                     )
+            # Same for allowed_resources: "<mcp>+..." with a known MCP.
+            for glob in identity.allowed_resources:
+                prefix = glob.split("+", 1)[0]
+                if prefix not in mcp_names:
+                    raise PolicyError(
+                        f"identity {identity_name!r}: allowed_resources entry "
+                        f"{glob!r} doesn't start with any known MCP name and '+' "
+                        f"(prefix {prefix!r}); known MCPs: {sorted(mcp_names)}"
+                    )
             # Every tool name referenced by tool_arg_overrides must be
             # allowed by one of the identity's allowed_tools globs.
             # An override on a tool the identity can't call is a typo —
@@ -679,6 +699,19 @@ class Policy:
         """True if any of the identity's globs matches ``tool``."""
         identity = self.identity(identity_name)
         return any(fnmatch.fnmatchcase(tool, glob) for glob in identity.allowed_tools)
+
+    def is_resource_allowed(self, identity_name: str, hub_uri: str) -> bool:
+        """True if any of the identity's ``allowed_resources`` globs matches.
+
+        ``hub_uri`` is a hub resource URI or URI template
+        (``<mcp>+<upstream-uri>``).
+        """
+        identity = self.identity(identity_name)
+        return any(fnmatch.fnmatchcase(hub_uri, g) for g in identity.allowed_resources)
+
+    def mcp_name_for_resource(self, hub_uri: str) -> str:
+        """Return the MCP name that owns ``hub_uri`` (its prefix before the first '+')."""
+        return hub_uri.split("+", 1)[0]
 
     def filter_tools(self, identity_name: str, tools: list[str]) -> list[str]:
         """Return the subset of ``tools`` allowed for this identity."""

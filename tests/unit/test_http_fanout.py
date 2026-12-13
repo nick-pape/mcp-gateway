@@ -182,6 +182,8 @@ async def test_start_eager_or_die_initializes_upstream() -> None:
     body = json.loads(init_req.content.decode())
     assert body["method"] == "initialize"
     assert body["params"]["protocolVersion"] == "2025-06-18"
+    # The hub proxies tools and (read-only) resources.
+    assert body["params"]["capabilities"] == {"tools": {}, "resources": {}}
 
 
 async def test_start_eager_or_die_is_idempotent() -> None:

@@ -10,6 +10,7 @@ keyed on the container's host:port URL.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -813,4 +814,24 @@ async def test_adoption_swallows_docker_list_failure() -> None:
     await fan.start_eager_or_die()  # MUST NOT raise
     assert fan._handles == {}
     assert docker_client.list_calls, "containers.list should have been attempted"
+    await fan.close()
+
+
+async def test_initialize_declares_tools_and_resources() -> None:
+    """The hub proxies tools and (read-only) resources, so it says so."""
+    routed = _RoutedTransport()
+    fan = _make_fanout(
+        docker_client=_FakeDockerClient(),
+        secret_backend=_StubSecretBackend(),
+        routed=routed,
+    )
+    await fan.start_eager_or_die()
+    await fan.call(identity="alice", request={"id": 1}, request_context={})
+    inits = [
+        json.loads(r.content)
+        for r in routed.requests
+        if r.url.path == "/mcp" and json.loads(r.content).get("method") == "initialize"
+    ]
+    assert inits, "expected an initialize POST"
+    assert inits[0]["params"]["capabilities"] == {"tools": {}, "resources": {}}
     await fan.close()

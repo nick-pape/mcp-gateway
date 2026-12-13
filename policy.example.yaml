@@ -216,6 +216,12 @@ identities:
     allowed_tools:
       - "technitium_*"
       - "paperless_*"
+    # Read-only MCP resources: globs over hub URIs "<mcp>+<upstream-uri>"
+    # (upstream paperless://inbox → hub paperless+paperless://inbox).
+    # Absent/empty = no resources. A glob matching a template's hub URI also
+    # allows reads through that template.
+    allowed_resources:
+      - "paperless+*"
     hitl:
       defaults: auto-approve
       overrides:

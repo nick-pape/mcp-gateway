@@ -12,6 +12,14 @@ follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
   text block. A single text block is still returned as a plain string.
 
 ### Added
+- Read-only resource proxying. Each upstream's resources and resource templates
+  are listed under hub URIs `<mcp>+<upstream-uri>` (`heb://cart` →
+  `heb+heb://cart`) and read through the caller's own per-identity worker with
+  the original URI; text and blob contents are relayed unchanged. New optional
+  per-identity `allowed_resources` globs over hub URIs (default: none) filter
+  the lists and gate reads; reads are audited (`uri`, never content). Upstream
+  `initialize` now declares `resources: {}`. MCP names may no longer contain
+  `+`. No subscriptions yet.
 - Per-MCP `request_timeout_s` in `policy.yaml` (http and container transports):
   the read timeout for calls to that upstream. Unset keeps the transport
   default (30 s http, 180 s container).

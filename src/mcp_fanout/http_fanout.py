@@ -66,7 +66,7 @@ SESSION_HEADER: str = "Mcp-Session-Id"
 
 _INITIALIZE_PARAMS: dict[str, Any] = {
     "protocolVersion": "2025-06-18",
-    "capabilities": {"tools": {}},
+    "capabilities": {"tools": {}, "resources": {}},
     "clientInfo": {
         "name": "mcp-fanout-http",
         "version": "0.0.0",
@@ -343,7 +343,7 @@ class HttpFanout:
             "method": "initialize",
             "params": {
                 "protocolVersion": "2025-06-18",
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "resources": {}},
                 "clientInfo": {"name": "mcp-fanout-http-probe", "version": "0.0.0"},
             },
         }

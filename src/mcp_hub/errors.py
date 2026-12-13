@@ -30,6 +30,8 @@ class ErrorCode(StrEnum):
     # Backend (fanout) failures
     BACKEND_CHILD_DEAD = "BACKEND_CHILD_DEAD"
     BACKEND_UNREACHABLE = "BACKEND_UNREACHABLE"
+    # The upstream answered with a JSON-RPC error (e.g. resource not found).
+    BACKEND_ERROR = "BACKEND_ERROR"
 
     # Catch-all
     INTERNAL_ERROR = "INTERNAL_ERROR"

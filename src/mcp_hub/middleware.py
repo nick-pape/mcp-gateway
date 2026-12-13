@@ -8,11 +8,15 @@ Order matters:
 
 1. :class:`IdentityMiddleware` — first, to validate JWT and stash
    identity in context state. All later middleware can read it.
-2. :class:`ToolCurationMiddleware` — filters ``tools/list`` per identity.
+2. :class:`ToolCurationMiddleware` — filters ``tools/list``,
+   ``resources/list`` and ``resources/templates/list`` per identity.
 3. :class:`HITLMiddleware` — gates ``tools/call`` per-tool with the
    approver. Defense-in-depth: also re-checks tool permission.
 4. :class:`AuditMiddleware` — wraps everything to emit structured
    JSONL on egress.
+5. :class:`ResourceReadMiddleware` — innermost: checks
+   ``allowed_resources`` and answers ``resources/read`` from the upstream.
+   Inside the audit middleware, so refused reads are audited too.
 """
 
 from __future__ import annotations
@@ -22,20 +26,30 @@ import json
 import logging
 import time
 from collections.abc import Collection, Sequence
-from typing import Any
+from typing import Any, Protocol, TypeVar
 
+from fastmcp.resources import Resource, ResourceTemplate
 from fastmcp.server.context import Context
 from fastmcp.server.dependencies import get_http_request
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.tool import Tool, ToolResult
 from mcp import McpError
-from mcp.types import CallToolRequestParams, ErrorData, ListToolsRequest
+from mcp.server.lowlevel.helper_types import ReadResourceContents
+from mcp.types import (
+    CallToolRequestParams,
+    ErrorData,
+    ListResourcesRequest,
+    ListResourceTemplatesRequest,
+    ListToolsRequest,
+    ReadResourceRequestParams,
+)
 
 from .audit import Audit, AuditLine, hash_args, new_request_id, now_iso
 from .auth import AuthFailed, InboundAuthenticator
 from .errors import ErrorCode
 from .interfaces import ApprovalRequest, ApprovalResult, Approver, CallOutcome
 from .policy import HITLAction, Policy
+from .resources import ResourceRoute
 
 
 def _ctx(context: MiddlewareContext[Any]) -> Context:
@@ -47,12 +61,17 @@ def _ctx(context: MiddlewareContext[Any]) -> Context:
 
 logger = logging.getLogger(__name__)
 
+_R = TypeVar("_R")
+
 
 # JSON-RPC error codes per the MCP spec are roughly:
 # -32000..-32099 reserved for server errors (we use this band)
 # -32001 = our generic policy/auth rejection
 _RPC_AUTH_REJECTED = -32001
 _RPC_POLICY_REJECTED = -32002
+# MCP spec: "Resource not found" is -32002 (it shares the number with our
+# policy rejection; the message tells them apart).
+_RPC_RESOURCE_NOT_FOUND = -32002
 
 
 # ---------------------------------------------------------------------------
@@ -146,6 +165,28 @@ class ToolCurationMiddleware(Middleware):
             for t in tools
             if self._policy.is_tool_allowed(identity, t.name)
         ]
+
+    async def on_list_resources(
+        self,
+        context: MiddlewareContext[ListResourcesRequest],
+        call_next: CallNext[ListResourcesRequest, Sequence[Resource]],
+    ) -> Sequence[Resource]:
+        resources = await call_next(context)
+        identity = _ctx(context).get_state("identity")
+        if identity is None:
+            return []
+        return [r for r in resources if self._policy.is_resource_allowed(identity, r.key)]
+
+    async def on_list_resource_templates(
+        self,
+        context: MiddlewareContext[ListResourceTemplatesRequest],
+        call_next: CallNext[ListResourceTemplatesRequest, Sequence[ResourceTemplate]],
+    ) -> Sequence[ResourceTemplate]:
+        templates = await call_next(context)
+        identity = _ctx(context).get_state("identity")
+        if identity is None:
+            return []
+        return [t for t in templates if self._policy.is_resource_allowed(identity, t.key)]
 
     def _justification_for(self, identity: str, tool: Tool) -> Tool:
         if tool.name not in self._justification_tools:
@@ -374,6 +415,79 @@ class HITLMiddleware(Middleware):
 
 
 # ---------------------------------------------------------------------------
+# ResourceReadMiddleware
+# ---------------------------------------------------------------------------
+
+
+class ResourceRouter(Protocol):
+    """What :class:`ResourceReadMiddleware` needs from the hub."""
+
+    def resolve_resource(self, hub_uri: str) -> ResourceRoute | None: ...
+
+    async def read_resource(
+        self,
+        route: ResourceRoute,
+        *,
+        identity: str,
+        request_context: dict[str, Any],
+    ) -> list[ReadResourceContents]: ...
+
+
+class ResourceReadMiddleware(Middleware):
+    """Gate and answer ``resources/read`` for proxied upstream resources.
+
+    Installed innermost, so it never calls ``call_next``: FastMCP's own
+    read path returns one content block per read, but an upstream read may
+    return several (text and blobs), and they are relayed unchanged.
+
+    The read is allowed if any ``allowed_resources`` glob matches the hub
+    URI, or the hub URI template it was read through. A disallowed read is
+    refused the same way as a disallowed tool, whether the resource exists
+    or not (no oracle).
+    """
+
+    def __init__(self, policy: Policy, router: ResourceRouter) -> None:
+        self._policy = policy
+        self._router = router
+
+    async def on_read_resource(
+        self,
+        context: MiddlewareContext[ReadResourceRequestParams],
+        call_next: CallNext[ReadResourceRequestParams, Sequence[ReadResourceContents]],
+    ) -> Sequence[ReadResourceContents]:
+        identity = _ctx(context).get_state("identity")
+        if identity is None:
+            raise McpError(
+                ErrorData(
+                    code=_RPC_AUTH_REJECTED,
+                    message=f"{ErrorCode.IDENTITY_UNKNOWN}: no identity in context",
+                )
+            )
+        uri = str(context.message.uri)
+        route = self._router.resolve_resource(uri)
+        names = route.policy_names if route is not None else (uri,)
+        if not any(self._policy.is_resource_allowed(identity, n) for n in names):
+            raise McpError(
+                ErrorData(
+                    code=_RPC_POLICY_REJECTED,
+                    message=f"{ErrorCode.POLICY_REJECTED}: resource {uri!r} "
+                    f"not allowed for identity {identity!r}",
+                )
+            )
+        if route is None:
+            raise McpError(
+                ErrorData(code=_RPC_RESOURCE_NOT_FOUND, message=f"Unknown resource: {uri!r}")
+            )
+        request_context: dict[str, Any] = {}
+        bearer_token = _ctx(context).get_state("bearer_token")
+        if isinstance(bearer_token, str):
+            request_context["bearer_token"] = bearer_token
+        return await self._router.read_resource(
+            route, identity=identity, request_context=request_context
+        )
+
+
+# ---------------------------------------------------------------------------
 # AuditMiddleware
 # ---------------------------------------------------------------------------
 
@@ -446,6 +560,63 @@ class AuditMiddleware(Middleware):
             )
             raise
 
+    async def on_list_resources(
+        self,
+        context: MiddlewareContext[ListResourcesRequest],
+        call_next: CallNext[ListResourcesRequest, Sequence[Resource]],
+    ) -> Sequence[Resource]:
+        return await self._audited(context, "resources/list", call_next)
+
+    async def on_list_resource_templates(
+        self,
+        context: MiddlewareContext[ListResourceTemplatesRequest],
+        call_next: CallNext[ListResourceTemplatesRequest, Sequence[ResourceTemplate]],
+    ) -> Sequence[ResourceTemplate]:
+        return await self._audited(context, "resources/templates/list", call_next)
+
+    async def on_read_resource(
+        self,
+        context: MiddlewareContext[ReadResourceRequestParams],
+        call_next: CallNext[ReadResourceRequestParams, Sequence[ReadResourceContents]],
+    ) -> Sequence[ReadResourceContents]:
+        return await self._audited(
+            context, "resources/read", call_next, uri=str(context.message.uri)
+        )
+
+    async def _audited(
+        self,
+        context: MiddlewareContext[Any],
+        method: str,
+        call_next: CallNext[Any, _R],
+        *,
+        uri: str | None = None,
+    ) -> _R:
+        """Run ``call_next`` and emit one line: ok, or error with its code.
+
+        Logs the hub URI, never the content.
+        """
+        start = time.monotonic()
+        try:
+            result = await call_next(context)
+        except Exception as exc:
+            self._emit(
+                context,
+                method=method,
+                status="error",
+                duration_s=time.monotonic() - start,
+                uri=uri,
+                error_code=(
+                    _extract_error_code(exc)
+                    if isinstance(exc, McpError)
+                    else ErrorCode.INTERNAL_ERROR
+                ),
+            )
+            raise
+        self._emit(
+            context, method=method, status="ok", duration_s=time.monotonic() - start, uri=uri
+        )
+        return result
+
     def _emit(
         self,
         context: MiddlewareContext[Any],
@@ -454,13 +625,19 @@ class AuditMiddleware(Middleware):
         status: str,
         duration_s: float,
         tool: str | None = None,
+        uri: str | None = None,
         args_hash: str | None = None,
         error_code: str | None = None,
     ) -> None:
         identity = _ctx(context).get_state("identity")
         request_id = _ctx(context).get_state("request_id") or "no-request-id"
         decision = _ctx(context).get_state("hitl_decision")
-        fanout = self._policy.mcp_name_for_tool(tool) if tool else None
+        if tool:
+            fanout: str | None = self._policy.mcp_name_for_tool(tool)
+        elif uri:
+            fanout = self._policy.mcp_name_for_resource(uri)
+        else:
+            fanout = None
         line = AuditLine(
             ts=now_iso(),
             request_id=request_id,
@@ -468,6 +645,7 @@ class AuditMiddleware(Middleware):
             status=status,
             identity=identity,
             tool=tool,
+            uri=uri,
             args_hash=args_hash,
             decision=decision,
             fanout=fanout,

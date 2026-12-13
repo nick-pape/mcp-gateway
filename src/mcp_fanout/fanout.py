@@ -211,7 +211,7 @@ class Fanout:
                     "method": "initialize",
                     "params": {
                         "protocolVersion": "2025-06-18",
-                        "capabilities": {"tools": {}},
+                        "capabilities": {"tools": {}, "resources": {}},
                         "clientInfo": {
                             "name": "mcp-fanout",
                             "version": "0.0.0",
