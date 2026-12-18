@@ -6,7 +6,11 @@ The :class:`Hub` class:
    :class:`SecretBackend`.
 2. Discovers each backend's tool schema by querying one stdio child
    per fanout.
-3. Registers each tool with FastMCP under the prefix ``<mcp_name>_``.
+3. Registers each tool with FastMCP under the prefix ``<mcp_name>_``,
+   and keeps those registrations current: an upstream's tools are listed
+   again when it sends ``notifications/tools/list_changed`` and every
+   ``server.tool_refresh_s`` seconds (:meth:`Hub.refresh_tools`); when they
+   change, connected clients get ``notifications/tools/list_changed``.
    Each tool's handler routes through the Fanout for per-identity
    dispatch. Lists each backend's resources and resource templates under
    hub URIs ``<mcp_name>+<upstream-uri>`` (read-only; see
@@ -30,11 +34,14 @@ __main__.py).
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import functools
 import keyword
 import logging
 import os
 import re
+import weakref
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any
@@ -43,6 +50,7 @@ from fastmcp import FastMCP
 from fastmcp.tools.tool import ToolResult
 from mcp import McpError
 from mcp.server.lowlevel.helper_types import ReadResourceContents
+from mcp.server.session import ServerSession
 from mcp.types import INTERNAL_ERROR, Annotations, ContentBlock, ErrorData, TextContent
 from pydantic import AnyUrl, Field, TypeAdapter, ValidationError
 
@@ -59,6 +67,7 @@ from .middleware import (
     HITLMiddleware,
     IdentityMiddleware,
     ResourceReadMiddleware,
+    SessionTrackingMiddleware,
     ToolCurationMiddleware,
 )
 from .policy import Policy
@@ -143,6 +152,15 @@ class Hub:
         # Proxied upstream resources, by hub URI, and resource templates.
         self._resources: dict[str, ProxiedResource] = {}
         self._templates: list[ProxiedResourceTemplate] = []
+        # Each upstream's tools as last listed, by upstream tool name: what
+        # refresh_tools diffs against.
+        self._upstream_tools: dict[str, dict[str, dict[str, Any]]] = {}
+        self._refresh_locks: dict[str, asyncio.Lock] = {}
+        self._refresh_task: asyncio.Task[None] | None = None
+        # Refreshes started by upstream notifications (kept so they aren't GC'd).
+        self._background: set[asyncio.Task[bool]] = set()
+        # Client sessions to tell when the hub's tools change.
+        self._sessions: weakref.WeakSet[ServerSession] = weakref.WeakSet()
         # FastMCP app — middleware installed at __init__ so tests can drive
         # it before start() is called.
         self.mcp = FastMCP(
@@ -188,6 +206,12 @@ class Hub:
                 auth_config=self._policy.config.auth,
                 docker_client=docker_client,
             )
+        # 1b. Re-list an upstream's tools when it says they changed.
+        for mcp_name, fanout in self._fanouts.items():
+            if isinstance(fanout, (Fanout, HttpFanout)):
+                fanout.on_notification = functools.partial(
+                    self._on_upstream_notification, mcp_name
+                )
         # 2. Eager-spawn each in turn. If any fails, close already-started
         #    ones before re-raising.
         try:
@@ -199,9 +223,18 @@ class Hub:
         # 3. Discover tools and resources from each fanout and register
         #    them with FastMCP.
         await self._register_all()
+        # 4. Poll for tool changes upstreams don't announce.
+        if self._policy.config.server.tool_refresh_s > 0:
+            self._refresh_task = asyncio.create_task(self._refresh_loop())
 
     async def close(self) -> None:
         """Tear down all fanouts. Idempotent."""
+        for task in [self._refresh_task, *self._background]:
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+        self._refresh_task = None
         for fanout in self._fanouts.values():
             try:
                 await fanout.close()
@@ -227,6 +260,7 @@ class Hub:
         # (first-added wraps outer-most). Audit wraps last so it can
         # log success/failure of the whole chain.
         self.mcp.add_middleware(IdentityMiddleware(self._validator))
+        self.mcp.add_middleware(SessionTrackingMiddleware(self._sessions))
         self.mcp.add_middleware(ToolCurationMiddleware(self._policy, self.justification_tools))
         # Pull HITL timeout from approver config (policy.yaml's
         # approver.config.timeout_default_s). Falls back to 120s if absent.
@@ -248,56 +282,146 @@ class Hub:
         under the prefix ``<mcp_name>_``. The handler routes through the
         Fanout using the per-request identity from context state. Then the
         same for resources (:meth:`_register_resources`).
-
-        The hub doesn't have a per-identity JWT at boot — IdentityMiddleware
-        only populates ``request_context.bearer_token`` for inbound user
-        requests. So for boot-time tools/list against fanouts that need a
-        bearer token (JwtPassthrough on container fanouts), we fall back
-        to the hub's own service-account JWT (fanout_jwt). Wrappers
-        accept aud=mcp-fanout-svc as a trusted-hub bootstrap audience
-        alongside their per-identity audience. See entrypoint.py's
-        OIDC_BOOT_AUDIENCE for the wrapper side.
         """
-        # Best-effort read of the hub's own JWT for boot-time discovery.
-        # If the file doesn't exist (e.g. test deploys with no refresher),
-        # we fall back to no token — works fine for fanouts that don't
-        # need one (BaoBackedBearer-only HTTP federations).
-        boot_bearer: str | None = None
+        boot_request_context = self._boot_request_context()
+        if boot_request_context:
+            logger.info("registering tools with the boot-time bearer (fanout_jwt)")
+        for mcp_name, fanout in self._fanouts.items():
+            tools = await self._list_tools(mcp_name, fanout, boot_request_context)
+            self._apply_tools(mcp_name, fanout, tools or [])
+            await self._register_resources(mcp_name, fanout, boot_request_context)
+
+    def _boot_request_context(self) -> dict[str, Any]:
+        """Request context for the hub's own calls (discovery, refresh).
+
+        The hub has no per-identity JWT outside an inbound request, so
+        calls to fanouts that need a bearer token (JwtPassthrough on
+        container fanouts) carry the hub's own service-account JWT
+        (fanout_jwt, re-read each time: it rotates). Wrappers accept
+        aud=mcp-fanout-svc as a trusted-hub bootstrap audience alongside
+        their per-identity audience; see entrypoint.py's OIDC_BOOT_AUDIENCE.
+        If the file doesn't exist (e.g. test deploys with no refresher),
+        there is no token: fine for fanouts that don't need one.
+        """
         # fanout_jwt lives alongside policy.yaml in the config dir; derive it
         # from MCP_HUB_CONFIG so it follows the deployment's path layout.
         jwt_path = (
             Path(os.environ.get("MCP_HUB_CONFIG", "/etc/mcp-gateway/policy.yaml")).parent
             / "fanout_jwt"
         )
+        boot_bearer: str | None = None
         if jwt_path.exists():
             with contextlib.suppress(OSError):
                 boot_bearer = jwt_path.read_text().strip() or None
-            if boot_bearer:
-                logger.info(
-                    "registering tools with boot-time bearer from %s (len=%d)",
-                    jwt_path,
-                    len(boot_bearer),
-                )
-        boot_request_context: dict[str, Any] = {}
-        if boot_bearer is not None:
-            boot_request_context[CTX_KEY_BEARER_TOKEN] = boot_bearer
+        return {CTX_KEY_BEARER_TOKEN: boot_bearer} if boot_bearer else {}
 
-        for mcp_name, fanout in self._fanouts.items():
-            sample_identity = next(iter(fanout.identities))
-            list_response = await _fanout_call(
-                fanout,
-                identity=sample_identity,
-                request={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/list",
-                },
-                request_context=boot_request_context,
+    async def _list_tools(
+        self, mcp_name: str, fanout: FanoutLike, request_context: dict[str, Any]
+    ) -> list[dict[str, Any]] | None:
+        """An upstream's ``tools/list``, as its first identity; None on an error reply.
+
+        A failed call raises.
+        """
+        response = await _fanout_call(
+            fanout,
+            identity=next(iter(fanout.identities)),
+            request={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            request_context=request_context,
+        )
+        if "error" in response:
+            logger.warning("tools: %s tools/list failed: %s", mcp_name, response["error"])
+            return None
+        tools = (response.get("result") or {}).get("tools") or []
+        return [t for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)]
+
+    def _apply_tools(
+        self, mcp_name: str, fanout: FanoutLike, tools: list[dict[str, Any]]
+    ) -> bool:
+        """Make the hub's ``<mcp_name>_*`` tools match ``tools``; True if any changed."""
+        new = {t["name"]: t for t in tools}
+        old = self._upstream_tools.get(mcp_name, {})
+        if new == old:
+            return False
+        gone = old.keys() - new.keys()
+        changed = [name for name, defn in new.items() if old.get(name) != defn]
+        for name in gone | {n for n in changed if n in old}:
+            prefixed = f"{mcp_name}_{name}"
+            with contextlib.suppress(Exception):
+                self.mcp._tool_manager.remove_tool(prefixed)  # noqa: SLF001
+            self.justification_tools.discard(prefixed)
+        for name in changed:
+            self._register_one_tool(mcp_name, fanout, new[name])
+        self._upstream_tools[mcp_name] = new
+        if old:
+            logger.info(
+                "tools: %s changed: %d added, %d removed, %d updated",
+                mcp_name,
+                len(new.keys() - old.keys()),
+                len(gone),
+                len([n for n in changed if n in old]),
             )
-            upstream_tools = list_response.get("result", {}).get("tools", [])
-            for tool_def in upstream_tools:
-                self._register_one_tool(mcp_name, fanout, tool_def)
-            await self._register_resources(mcp_name, fanout, boot_request_context)
+        return True
+
+    async def refresh_tools(self, mcp_name: str) -> bool:
+        """List ``mcp_name``'s tools again and apply what changed.
+
+        Returns True if the hub's tools changed (connected clients are then
+        sent ``notifications/tools/list_changed``). If the upstream can't
+        be listed, its tools stay as they were.
+        """
+        fanout = self._fanouts.get(mcp_name)
+        if fanout is None:
+            return False
+        async with self._refresh_locks.setdefault(mcp_name, asyncio.Lock()):
+            try:
+                tools = await self._list_tools(mcp_name, fanout, self._boot_request_context())
+            except Exception as exc:
+                logger.warning("tools: refresh of %s failed, tools kept: %s", mcp_name, exc)
+                return False
+            if tools is None:
+                return False
+            changed = self._apply_tools(mcp_name, fanout, tools)
+        if changed:
+            await self._notify_tools_changed()
+        return changed
+
+    def _on_upstream_notification(self, mcp_name: str, message: dict[str, Any]) -> None:
+        """A fanout's notification callback: refresh on ``tools/list_changed``.
+
+        Called while the fanout is mid-call, so the refresh runs as its own task.
+        """
+        if message.get("method") != "notifications/tools/list_changed":
+            return
+        task = asyncio.create_task(self.refresh_tools(mcp_name))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _refresh_loop(self) -> None:
+        """Every ``server.tool_refresh_s``, refresh each upstream's tools.
+
+        Container upstreams are skipped: listing would keep the first
+        identity's container from ever going idle.
+        """
+        interval = self._policy.config.server.tool_refresh_s
+        while True:
+            await asyncio.sleep(interval)
+            for mcp_name, fanout in list(self._fanouts.items()):
+                if isinstance(fanout, ContainerFanout):
+                    continue
+                try:
+                    await self.refresh_tools(mcp_name)
+                except Exception:
+                    logger.exception("tools: refresh of %s failed", mcp_name)
+
+    async def _notify_tools_changed(self) -> None:
+        """Send ``notifications/tools/list_changed`` to every known session."""
+        for session in list(self._sessions):
+            try:
+                async with asyncio.timeout(5):
+                    await session.send_tool_list_changed()
+            except Exception:
+                # Gone (closed stream) or stuck: forget it.
+                self._sessions.discard(session)
 
     # -----------------------------------------------------------------------
     # Resources (read-only)
@@ -642,6 +766,9 @@ class Hub:
         # Replace the auto-generated parameters schema with the upstream's
         # actual tool schema so the LLM sees correct field names/types.
         tool.parameters = input_schema
+        # The tool manager, not FastMCP.add_tool: that one also queues a
+        # list_changed for the current request's session only; the hub tells
+        # every session itself (_notify_tools_changed).
         self.mcp._tool_manager.add_tool(tool)  # noqa: SLF001
 
 

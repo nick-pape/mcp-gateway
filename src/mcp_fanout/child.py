@@ -18,12 +18,18 @@ Defenses against hostile/buggy children:
   emitting unbounded output ballons hub RSS until OOM.
 - A closed stdout (child exited mid-call) surfaces as
   :class:`BackendChildDead`, not a hang.
+
+A notification the child writes (a line with a ``method`` and no ``id``,
+such as ``notifications/tools/list_changed``) is not a response: it is
+handed to ``on_notification`` and the read goes on. Notifications written
+between calls are read at the start of the next call.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from typing import Any
 
 from .exceptions import BackendChildDead
@@ -38,10 +44,12 @@ class ChildProcess:
         process: asyncio.subprocess.Process,
         identity: str,
         max_response_bytes: int,
+        on_notification: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._process = process
         self._identity = identity
         self._max_response_bytes = max_response_bytes
+        self._on_notification = on_notification
         self._lock = asyncio.Lock()
 
     @property
@@ -82,33 +90,46 @@ class ChildProcess:
                     f"child for identity={self._identity!r} closed stdin during write"
                 ) from exc
 
-            try:
-                line = await self._process.stdout.readuntil(b"\n")
-            except asyncio.IncompleteReadError as exc:
-                raise BackendChildDead(
-                    f"child for identity={self._identity!r} closed stdout mid-response"
-                ) from exc
-            except asyncio.LimitOverrunError as exc:
-                # Default StreamReader limit (64KiB) tripped before our cap;
-                # treat as oversized response.
-                raise BackendChildDead(
-                    f"child for identity={self._identity!r} response exceeded reader limit"
-                ) from exc
+            while True:
+                parsed = await self._read_message()
+                if "id" in parsed or "method" not in parsed:
+                    return parsed
+                if self._on_notification is not None:
+                    self._on_notification(parsed)
 
-            if len(line) > self._max_response_bytes:
-                raise BackendChildDead(
-                    f"child for identity={self._identity!r} response "
-                    f"{len(line)} bytes > max_response_bytes={self._max_response_bytes}"
-                )
+    async def _read_message(self) -> dict[str, Any]:
+        """Read one JSON-RPC message line from the child's stdout."""
+        assert self._process.stdout is not None
+        try:
+            line = await self._process.stdout.readuntil(b"\n")
+        except asyncio.IncompleteReadError as exc:
+            raise BackendChildDead(
+                f"child for identity={self._identity!r} closed stdout mid-response"
+            ) from exc
+        except asyncio.LimitOverrunError as exc:
+            # Default StreamReader limit (64KiB) tripped before our cap;
+            # treat as oversized response.
+            raise BackendChildDead(
+                f"child for identity={self._identity!r} response exceeded reader limit"
+            ) from exc
 
-            try:
-                parsed: dict[str, Any] = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise BackendChildDead(
-                    f"child for identity={self._identity!r} emitted unparseable response"
-                ) from exc
+        if len(line) > self._max_response_bytes:
+            raise BackendChildDead(
+                f"child for identity={self._identity!r} response "
+                f"{len(line)} bytes > max_response_bytes={self._max_response_bytes}"
+            )
 
-            return parsed
+        try:
+            parsed = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BackendChildDead(
+                f"child for identity={self._identity!r} emitted unparseable response"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise BackendChildDead(
+                f"child for identity={self._identity!r} emitted a non-object message"
+            )
+        return parsed
 
     async def send_notification(self, request: dict[str, Any]) -> None:
         """Send a JSON-RPC notification (no response read).

@@ -36,7 +36,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import Any
 
@@ -137,6 +137,10 @@ class HttpFanout:
         # id; from then on every identity needs its own session.
         self._session_mode: bool = False
         self._sessions: dict[str, str] = {}
+        # Called with each notification an upstream sends ahead of a reply
+        # in an SSE response (e.g. notifications/tools/list_changed). Set by
+        # the hub. No standalone GET stream is opened.
+        self.on_notification: Callable[[dict[str, Any]], None] | None = None
         self._session_locks: dict[str, asyncio.Lock] = {}
         # JSON-RPC ids for upstream requests: unique per fanout. Callers may all
         # send the same id; concurrent requests in one upstream session must
@@ -567,6 +571,9 @@ class HttpFanout:
                 raise HttpUpstreamFailed(
                     f"HttpFanout({self._mcp_name}): upstream returned unparseable SSE: {exc}"
                 ) from exc
+            if self.on_notification is not None:
+                for message in _sse_notifications(response.text):
+                    self.on_notification(message)
         else:
             try:
                 parsed = response.json()
@@ -635,6 +642,23 @@ class HttpFanout:
 # ---------------------------------------------------------------------------
 # SSE single-message parser
 # ---------------------------------------------------------------------------
+
+
+def _sse_notifications(body: str) -> list[dict[str, Any]]:
+    """The JSON-RPC notifications (``method``, no ``id``) in an SSE body."""
+    import json as _json
+
+    out: list[dict[str, Any]] = []
+    for raw_line in body.splitlines():
+        if not raw_line.startswith("data:"):
+            continue
+        try:
+            obj = _json.loads(raw_line[len("data:") :])
+        except _json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and "method" in obj and "id" not in obj:
+            out.append(obj)
+    return out
 
 
 def _parse_single_sse_message(body: str) -> dict[str, Any]:

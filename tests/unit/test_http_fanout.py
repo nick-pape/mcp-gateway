@@ -549,3 +549,31 @@ def test_sse_raises_when_no_data_line_parses() -> None:
     body = "data: not json at all\ndata: also not json\n\n"
     with pytest.raises(ValueError, match="none parsed to a JSON object"):
         _parse_single_sse_message(body)
+
+
+async def test_call_hands_sse_notifications_to_callback() -> None:
+    """A list_changed sent ahead of the reply in an SSE response reaches the hub."""
+    note = '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'
+    final = '{"jsonrpc":"2.0","id":5,"result":{"content":[]}}'
+    body = f"event: message\ndata: {note}\n\nevent: message\ndata: {final}\n\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if b'"initialize"' in request.content:
+            return httpx.Response(200, json=_initialize_response())
+        if b'"id"' not in request.content:
+            return httpx.Response(202)
+        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    fanout, _ = _make_fanout(httpx.MockTransport(handler))
+    seen: list[dict[str, Any]] = []
+    fanout.on_notification = seen.append
+    try:
+        await fanout.start_eager_or_die()
+        out = await fanout.call(
+            identity="claude-code-dev",
+            request={"jsonrpc": "2.0", "id": 5, "method": "tools/call"},
+        )
+    finally:
+        await fanout.close()
+    assert out == {"jsonrpc": "2.0", "id": 5, "result": {"content": []}}
+    assert seen == [{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}]

@@ -9,6 +9,7 @@ version: 1
 server:
   bind: "0.0.0.0:8443"          # docker-network interface only; not 0.0.0.0
   hitl_webhook_path: /hitl/ack
+  tool_refresh_s: 300           # re-list upstream tools this often; 0 = off
 
 auth:
   # Inbound auth mode. Default `oidc` (shown below). To run with NO IdP:

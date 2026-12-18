@@ -16,6 +16,12 @@ Resources (read-only):
   client sent (so tests can check the declared capabilities)
 - template ``echo://user/{name}`` — JSON naming ``name`` and the secret
 
+Tool-list changes (for the hub's tool refresh): with ``$ECHO_TOOLS_FILE``
+set, ``tools/list`` returns the JSON list in that file (re-read on every
+call) instead of the single ``echo`` tool. Calling ``echo`` with text
+``__list_changed__`` writes a ``notifications/tools/list_changed`` line
+before the response.
+
 Framing: newline-delimited JSON, per the MCP spec for stdio transport.
 Run as a script: ``python -m tests.fakes.echo_mcp`` or
 ``python tests/fakes/echo_mcp.py``.
@@ -136,6 +142,10 @@ def handle(request: dict[str, Any]) -> dict[str, Any]:
         )
 
     if method == "tools/list":
+        tools_file = os.environ.get("ECHO_TOOLS_FILE")
+        if tools_file and os.path.exists(tools_file):
+            with open(tools_file, encoding="utf-8") as f:
+                return _ok(msg_id, {"tools": json.loads(f.read())})
         return _ok(
             msg_id,
             {
@@ -203,6 +213,12 @@ def main() -> int:
         if "id" not in request:
             continue
         response = handle(request)
+        params = request.get("params") or {}
+        if request.get("method") == "tools/call" and (params.get("arguments") or {}).get(
+            "text"
+        ) == "__list_changed__":
+            note = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+            sys.stdout.write(json.dumps(note) + "\n")
         sys.stdout.write(json.dumps(response) + "\n")
         sys.stdout.flush()
     return 0

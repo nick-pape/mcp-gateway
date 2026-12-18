@@ -327,3 +327,35 @@ class _FilePassthroughBackend:
 
     async def close(self) -> None:
         return None
+
+
+async def test_fanout_hands_upstream_notifications_to_callback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A notification line before the response is not taken as the response."""
+    monkeypatch.setenv("ECHO_IRONCLAW", "ironclaw-token")
+    fanout = Fanout(
+        mcp_name="echo",
+        command=_echo_command(),
+        identities=[_identity("ironclaw")],
+        secret_backend=_FilePassthroughBackend(),
+        runtime_dir=tmp_path,
+    )
+    seen: list[dict[str, object]] = []
+    fanout.on_notification = seen.append
+    try:
+        await fanout.start_eager_or_die()
+        resp = await fanout.call(
+            identity="ironclaw",
+            request={
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "echo", "arguments": {"text": "__list_changed__"}},
+            },
+        )
+    finally:
+        await fanout.close()
+    assert resp["id"] == 7
+    assert "echo:__list_changed__" in resp["result"]["content"][0]["text"]
+    assert seen == [{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}]
