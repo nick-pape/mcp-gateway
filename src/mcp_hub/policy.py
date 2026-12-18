@@ -71,6 +71,10 @@ class ServerConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     bind: str = "127.0.0.1:8443"
     hitl_webhook_path: str = "/hitl/ack"
+    # Re-list every upstream's tools this often (seconds) and apply what
+    # changed, for upstreams that never send notifications/tools/list_changed.
+    # 0 turns the poll off. Container-transport upstreams are not polled.
+    tool_refresh_s: float = Field(default=300.0, ge=0)
 
 
 class AuthConfig(BaseModel):

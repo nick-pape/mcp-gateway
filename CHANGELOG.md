@@ -7,6 +7,19 @@ follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 ## [Unreleased]
 
 ### Fixed
+- Upstream tool lists no longer go stale after boot (a deleted Home
+  Assistant script stayed in agents' tool lists until the hub restarted).
+  The hub lists an upstream's tools again when it sends
+  `notifications/tools/list_changed` (stdio: any time it writes one; http:
+  ahead of a reply in an SSE response, no standalone GET stream) and every
+  `server.tool_refresh_s` seconds (new, default 300, `0` = off; container
+  upstreams are not polled). Added, removed and changed tools are applied;
+  a failed listing keeps the tools as they were. When the hub's tools
+  change, every connected client session gets
+  `notifications/tools/list_changed` (`tools.listChanged` was already
+  declared). Per-identity curation applies to the new list as before.
+  Resources are still listed only at boot. A stdio upstream's notification
+  is no longer mistaken for the response to the pending request.
 - Tool results are relayed block for block: a result with several content
   blocks or non-text ones (image, resource_link) used to be cut to its first
   text block. A single text block is still returned as a plain string.

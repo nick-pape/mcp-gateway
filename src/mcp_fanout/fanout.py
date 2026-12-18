@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,6 +112,9 @@ class Fanout:
         self._extra_env = dict(extra_env or {})
         self._children: dict[str, ChildProcess] = {}
         self._token_files: list[Path] = []
+        # Called with each notification a child sends (e.g.
+        # notifications/tools/list_changed). Set by the hub.
+        self.on_notification: Callable[[dict[str, Any]], None] | None = None
 
     @property
     def mcp_name(self) -> str:
@@ -197,6 +200,7 @@ class Fanout:
             process=process,
             identity=cfg.identity,
             max_response_bytes=self._max_response_bytes,
+            on_notification=self._notify,
         )
 
         # 4. MCP initialization handshake. Required by spec before any
@@ -234,6 +238,10 @@ class Fanout:
             ) from exc
 
         self._children[cfg.identity] = child
+
+    def _notify(self, message: dict[str, Any]) -> None:
+        if self.on_notification is not None:
+            self.on_notification(message)
 
     async def call(self, *, identity: str, request: dict[str, Any]) -> dict[str, Any]:
         """Forward a JSON-RPC request to the child for ``identity``.

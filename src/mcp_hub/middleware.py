@@ -25,7 +25,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, MutableSet, Sequence
 from typing import Any, Protocol, TypeVar
 
 from fastmcp.resources import Resource, ResourceTemplate
@@ -35,6 +35,7 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.tool import Tool, ToolResult
 from mcp import McpError
 from mcp.server.lowlevel.helper_types import ReadResourceContents
+from mcp.server.session import ServerSession
 from mcp.types import (
     CallToolRequestParams,
     ErrorData,
@@ -127,6 +128,35 @@ class IdentityMiddleware(Middleware):
         # The key matches mcp_hub.auth_strategies.CTX_KEY_BEARER_TOKEN.
         if identity.bearer_token is not None:
             _ctx(context).set_state("bearer_token", identity.bearer_token)
+        return await call_next(context)
+
+
+# ---------------------------------------------------------------------------
+# SessionTrackingMiddleware
+# ---------------------------------------------------------------------------
+
+
+class SessionTrackingMiddleware(Middleware):
+    """Remember the client sessions that made an (authenticated) request.
+
+    FastMCP only sends ``notifications/tools/list_changed`` to the session of
+    the request that changed the tools; the hub's tools change in the
+    background (an upstream refresh), so the hub tells every session it has
+    seen. Installed after :class:`IdentityMiddleware`, so a session whose
+    requests all failed auth is never tracked.
+    """
+
+    def __init__(self, sessions: MutableSet[ServerSession]) -> None:
+        self._sessions = sessions
+
+    async def on_request(
+        self,
+        context: MiddlewareContext[Any],
+        call_next: CallNext[Any, Any],
+    ) -> Any:
+        fc = context.fastmcp_context
+        if fc is not None and fc.request_context is not None:
+            self._sessions.add(fc.request_context.session)
         return await call_next(context)
 
 
