@@ -237,7 +237,7 @@ class ContainerFanout:
         return self._identities
 
     async def start_eager_or_die(self) -> None:
-        """Validate Docker reachability + image existence; do NOT pre-spawn.
+        """Validate Docker reachability, pull the image if it is missing; do NOT pre-spawn.
 
         Containers are spawned lazily on first :meth:`call` per identity.
         Failing this method aborts hub startup, same as the stdio Fanout
@@ -265,11 +265,19 @@ class ContainerFanout:
                 ) from exc
             try:
                 await asyncio.to_thread(self._docker.images.get, self._image)
-            except docker.errors.ImageNotFound as exc:
-                raise HttpUpstreamFailed(
-                    f"ContainerFanout({self._mcp_name}): image {self._image!r} not "
-                    f"found on docker host; build or pull it before starting the hub"
-                ) from exc
+            except docker.errors.ImageNotFound:
+                # A new pin (or a pruned image): pull it rather than fail the hub's start-up.
+                logger.info(
+                    "ContainerFanout(%s): image %s not on the docker host; pulling",
+                    self._mcp_name, self._image,
+                )
+                try:
+                    await asyncio.to_thread(self._docker.images.pull, self._image)
+                except docker.errors.APIError as exc:
+                    raise HttpUpstreamFailed(
+                        f"ContainerFanout({self._mcp_name}): image {self._image!r} not "
+                        f"found on docker host and pull failed: {exc}"
+                    ) from exc
             except docker.errors.APIError as exc:
                 raise HttpUpstreamFailed(
                     f"ContainerFanout({self._mcp_name}): docker images.get failed: {exc}"
@@ -725,8 +733,18 @@ class ContainerFanout:
                     self._mcp_name, getattr(c, "short_id", "?"), exc,
                 )
                 continue
-            labels = ((c.attrs or {}).get("Config") or {}).get("Labels") or {}
+            config = (c.attrs or {}).get("Config") or {}
+            labels = config.get("Labels") or {}
             identity_label = labels.get("identity", "")
+            if config.get("Image") and config["Image"] != self._image:
+                # Spawned from an image the policy no longer pins: replace it on next call.
+                logger.info(
+                    "ContainerFanout(%s): removing container %s (image %s, policy pins %s)",
+                    self._mcp_name, getattr(c, "short_id", "?"), config["Image"], self._image,
+                )
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(c.remove, force=True)
+                continue
             if self._scope == "per-identity":
                 if identity_label not in self._identities:
                     logger.info(

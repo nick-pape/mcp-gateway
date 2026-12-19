@@ -102,6 +102,7 @@ class _FakeContainer:
         labels: dict[str, str] | None = None,
         created: str = "2026-05-16T00:00:00.000000000Z",
         include_port_binding: bool = True,
+        image: str | None = None,
     ) -> None:
         self.name = name
         self.short_id = name[:12]
@@ -111,7 +112,7 @@ class _FakeContainer:
             ports = {"8080/tcp": [{"HostPort": str(host_port)}]}
         self.attrs: dict[str, Any] = {
             "Created": created,
-            "Config": {"Labels": dict(labels or {})},
+            "Config": {"Labels": dict(labels or {}), **({"Image": image} if image else {})},
             "NetworkSettings": {"Ports": ports},
         }
         self._host_port = host_port
@@ -134,11 +135,14 @@ class _FakeDockerClient:
         self,
         *,
         image_present: bool = True,
+        pull_ok: bool = True,
         ping_ok: bool = True,
         pre_existing: list[_FakeContainer] | None = None,
         list_raises: Exception | None = None,
     ) -> None:
         self._image_present = image_present
+        self._pull_ok = pull_ok
+        self.pulls: list[str] = []
         self._ping_ok = ping_ok
         self._pre_existing: list[_FakeContainer] = list(pre_existing or [])
         self._list_raises = list_raises
@@ -148,6 +152,7 @@ class _FakeDockerClient:
         self._port_seq = 12000
         self.images = MagicMock()
         self.images.get = self._images_get
+        self.images.pull = self._images_pull
         self.containers = MagicMock()
         self.containers.run = self._containers_run
         self.containers.list = self._containers_list
@@ -164,6 +169,15 @@ class _FakeDockerClient:
             import docker.errors
 
             raise docker.errors.ImageNotFound(f"image not found: {image}")
+        return MagicMock(id=f"sha256:{image}")
+
+    def _images_pull(self, image: str) -> Any:
+        self.pulls.append(image)
+        if not self._pull_ok:
+            import docker.errors
+
+            raise docker.errors.APIError(f"pull failed (forced): {image}")
+        self._image_present = True
         return MagicMock(id=f"sha256:{image}")
 
     def _containers_run(self, **kwargs: Any) -> _FakeContainer:
@@ -290,13 +304,33 @@ async def test_start_eager_or_die_ping_failure() -> None:
         await fan.start_eager_or_die()
 
 
-async def test_start_eager_or_die_missing_image() -> None:
+async def test_start_eager_or_die_pulls_a_missing_image() -> None:
+    """A pinned image not on the host yet (a new pin, or pruned) is pulled, not fatal."""
     routed = _RoutedTransport()
     docker = _FakeDockerClient(image_present=False)
     secrets = _StubSecretBackend()
     fan = _make_fanout(docker_client=docker, secret_backend=secrets, routed=routed)
-    with pytest.raises(HttpUpstreamFailed, match="not found"):
+    await fan.start_eager_or_die()
+    assert docker.pulls == ["mcp-pape-house/heb-mcp-wrapper:test"]
+    await fan.close()
+
+
+async def test_start_eager_or_die_missing_image_pull_fails() -> None:
+    routed = _RoutedTransport()
+    docker = _FakeDockerClient(image_present=False, pull_ok=False)
+    secrets = _StubSecretBackend()
+    fan = _make_fanout(docker_client=docker, secret_backend=secrets, routed=routed)
+    with pytest.raises(HttpUpstreamFailed, match="not found.*pull failed"):
         await fan.start_eager_or_die()
+
+
+async def test_present_image_is_not_pulled() -> None:
+    routed = _RoutedTransport()
+    docker = _FakeDockerClient(image_present=True)
+    fan = _make_fanout(docker_client=docker, secret_backend=_StubSecretBackend(), routed=routed)
+    await fan.start_eager_or_die()
+    assert docker.pulls == []
+    await fan.close()
 
 
 # ---------------------------------------------------------------------------
@@ -692,6 +726,26 @@ async def test_adopts_existing_shared_scope_container() -> None:
     assert fan._handles[SHARED_KEY].port == 12345
     assert docker.run_calls == []  # no respawn happened
     assert not pre.removed
+    await fan.close()
+
+
+async def test_adoption_replaces_a_container_running_another_image() -> None:
+    """After the policy pins a new image, the old fanout container is removed, not adopted."""
+    routed = _RoutedTransport()
+    old = _FakeContainer(
+        name="mcp-fakemcp-shared-1700000000",
+        host_port=12345,
+        labels=_adopt_labels("heb", "shared"),
+        image="mcp-pape-house/heb-mcp-wrapper:old",
+    )
+    docker = _FakeDockerClient(pre_existing=[old])
+    fan = _make_fanout(
+        docker_client=docker, secret_backend=_StubSecretBackend(), routed=routed,
+        scope="shared", identities=["alice", "bob"],
+    )
+    await fan.start_eager_or_die()
+    assert fan._handles == {}
+    assert old.removed
     await fan.close()
 
 
