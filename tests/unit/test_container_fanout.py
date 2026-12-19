@@ -259,8 +259,8 @@ def _make_fanout(
     auth: _StaticBearer | None = None,
 ) -> ContainerFanout:
     return ContainerFanout(
-        mcp_name="heb",
-        image="mcp-pape-house/heb-mcp-wrapper:test",
+        mcp_name="shop",
+        image="example/shop-mcp-wrapper:test",
         scope=scope,
         identities=identities or ["alice", "bob"],
         oidc_issuer="https://auth.example/",
@@ -291,7 +291,7 @@ async def test_start_eager_or_die_success() -> None:
     fan = _make_fanout(docker_client=docker, secret_backend=secrets, routed=routed)
     await fan.start_eager_or_die()
     assert fan.identities == ("alice", "bob")
-    assert fan.mcp_name == "heb"
+    assert fan.mcp_name == "shop"
     await fan.close()
 
 
@@ -311,7 +311,7 @@ async def test_start_eager_or_die_pulls_a_missing_image() -> None:
     secrets = _StubSecretBackend()
     fan = _make_fanout(docker_client=docker, secret_backend=secrets, routed=routed)
     await fan.start_eager_or_die()
-    assert docker.pulls == ["mcp-pape-house/heb-mcp-wrapper:test"]
+    assert docker.pulls == ["example/shop-mcp-wrapper:test"]
     await fan.close()
 
 
@@ -418,16 +418,16 @@ async def test_spawn_injects_oidc_and_secrets_into_container_env() -> None:
     docker = _FakeDockerClient()
     secrets = _StubSecretBackend(
         secrets={
-            ("heb", "alice", "services/heb/alice", "api_token"): "alice-token-XYZ",
+            ("shop", "alice", "services/shop/alice", "api_token"): "alice-token-XYZ",
         }
     )
     fan = _make_fanout(
         docker_client=docker,
         secret_backend=secrets,
         routed=routed,
-        env={"HEB_DEFAULT_STORE": "590", "MCP_COMMAND": "texas-grocery-mcp"},
+        env={"SHOP_DEFAULT_STORE": "590", "MCP_COMMAND": "shop-mcp"},
         secrets_to_env={
-            "HEB_PROXY_TOKEN": SecretRef(path="services/heb/{identity}", field="api_token"),
+            "SHOP_PROXY_TOKEN": SecretRef(path="services/shop/{identity}", field="api_token"),
         },
     )
     await fan.start_eager_or_die()
@@ -440,12 +440,12 @@ async def test_spawn_injects_oidc_and_secrets_into_container_env() -> None:
     assert env["OIDC_ISSUER"] == "https://auth.example/"
     assert env["OIDC_DISCOVERY_URL"] == "https://auth.example/application/o/mcp-fanout-svc"
     assert env["OIDC_AUDIENCE"] == "mcp-alice"
-    assert env["HEB_DEFAULT_STORE"] == "590"
-    assert env["MCP_COMMAND"] == "texas-grocery-mcp"
-    assert env["HEB_PROXY_TOKEN"] == "alice-token-XYZ"
+    assert env["SHOP_DEFAULT_STORE"] == "590"
+    assert env["MCP_COMMAND"] == "shop-mcp"
+    assert env["SHOP_PROXY_TOKEN"] == "alice-token-XYZ"
 
     # Secret resolution recorded with the formatted (per-identity) path
-    assert ("heb", "alice", "services/heb/alice", "api_token") in secrets.resolutions
+    assert ("shop", "alice", "services/shop/alice", "api_token") in secrets.resolutions
     await fan.close()
 
 
@@ -453,13 +453,13 @@ async def test_secret_resolution_failure_propagates_as_http_upstream_failed() ->
     routed = _RoutedTransport()
     docker = _FakeDockerClient()
     secrets = _StubSecretBackend()
-    secrets.fail_for.add(("heb", "alice", "services/heb/alice", "api_token"))
+    secrets.fail_for.add(("shop", "alice", "services/shop/alice", "api_token"))
     fan = _make_fanout(
         docker_client=docker,
         secret_backend=secrets,
         routed=routed,
         secrets_to_env={
-            "HEB_PROXY_TOKEN": SecretRef(path="services/heb/{identity}", field="api_token"),
+            "SHOP_PROXY_TOKEN": SecretRef(path="services/shop/{identity}", field="api_token"),
         },
     )
     await fan.start_eager_or_die()
@@ -581,8 +581,8 @@ async def test_spawn_with_volumes_passes_per_identity_volume_to_docker() -> None
         routed=routed,
         volumes_per_identity=[
             VolumeMountSpec(
-                container_path="/home/appuser/.texas-grocery-mcp",
-                volume_name_template="heb-state-{identity}",
+                container_path="/home/appuser/.shop-mcp",
+                volume_name_template="shop-state-{identity}",
             ),
         ],
     )
@@ -592,8 +592,8 @@ async def test_spawn_with_volumes_passes_per_identity_volume_to_docker() -> None
     volumes = docker.run_calls[0].get("volumes")
     assert volumes is not None, "volumes kwarg should be passed to docker.containers.run"
     assert volumes == {
-        "heb-state-alice": {
-            "bind": "/home/appuser/.texas-grocery-mcp",
+        "shop-state-alice": {
+            "bind": "/home/appuser/.shop-mcp",
             "mode": "rw",
         },
     }
@@ -709,7 +709,7 @@ async def test_adopts_existing_shared_scope_container() -> None:
     pre = _FakeContainer(
         name="mcp-fakemcp-shared-1700000000",
         host_port=12345,
-        labels=_adopt_labels("heb", "shared"),
+        labels=_adopt_labels("shop", "shared"),
         created="2026-05-16T00:00:01Z",
     )
     docker = _FakeDockerClient(pre_existing=[pre])
@@ -735,8 +735,8 @@ async def test_adoption_replaces_a_container_running_another_image() -> None:
     old = _FakeContainer(
         name="mcp-fakemcp-shared-1700000000",
         host_port=12345,
-        labels=_adopt_labels("heb", "shared"),
-        image="mcp-pape-house/heb-mcp-wrapper:old",
+        labels=_adopt_labels("shop", "shared"),
+        image="example/shop-mcp-wrapper:old",
     )
     docker = _FakeDockerClient(pre_existing=[old])
     fan = _make_fanout(
@@ -754,22 +754,22 @@ async def test_adopts_newest_removes_duplicates_shared() -> None:
     routed = _RoutedTransport()
     oldest = _FakeContainer(
         name="mcp-fakemcp-shared-1700000000", host_port=12000,
-        labels=_adopt_labels("heb", "shared"),
+        labels=_adopt_labels("shop", "shared"),
         created="2026-05-15T20:00:00Z",
     )
     middle1 = _FakeContainer(
         name="mcp-fakemcp-shared-1700001000", host_port=12001,
-        labels=_adopt_labels("heb", "shared"),
+        labels=_adopt_labels("shop", "shared"),
         created="2026-05-15T22:00:00Z",
     )
     middle2 = _FakeContainer(
         name="mcp-fakemcp-shared-1700002000", host_port=12002,
-        labels=_adopt_labels("heb", "shared"),
+        labels=_adopt_labels("shop", "shared"),
         created="2026-05-15T23:30:00Z",
     )
     newest = _FakeContainer(
         name="mcp-fakemcp-shared-1700003000", host_port=12003,
-        labels=_adopt_labels("heb", "shared"),
+        labels=_adopt_labels("shop", "shared"),
         created="2026-05-16T00:00:00Z",
     )
     docker = _FakeDockerClient(pre_existing=[oldest, middle1, newest, middle2])
@@ -794,7 +794,7 @@ async def test_adoption_drops_unknown_identity_per_identity_scope() -> None:
     routed = _RoutedTransport()
     bob_orphan = _FakeContainer(
         name="mcp-fakemcp-bob-1700000000", host_port=12100,
-        labels=_adopt_labels("heb", "bob", scope="per-identity"),
+        labels=_adopt_labels("shop", "bob", scope="per-identity"),
         created="2026-05-16T00:00:00Z",
     )
     docker = _FakeDockerClient(pre_existing=[bob_orphan])
@@ -815,7 +815,7 @@ async def test_adoption_drops_non_running_containers() -> None:
     routed = _RoutedTransport()
     exited = _FakeContainer(
         name="mcp-fakemcp-shared-1700000000", host_port=12200,
-        labels=_adopt_labels("heb", "shared"),
+        labels=_adopt_labels("shop", "shared"),
         status="exited",
         created="2026-05-16T00:00:00Z",
     )
@@ -836,7 +836,7 @@ async def test_adoption_drops_containers_without_port_binding() -> None:
     routed = _RoutedTransport()
     no_port = _FakeContainer(
         name="mcp-fakemcp-shared-1700000000", host_port=12300,
-        labels=_adopt_labels("heb", "shared"),
+        labels=_adopt_labels("shop", "shared"),
         created="2026-05-16T00:00:00Z",
         include_port_binding=False,
     )
